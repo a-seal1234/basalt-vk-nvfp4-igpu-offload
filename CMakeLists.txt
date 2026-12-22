@@ -36,6 +36,7 @@ option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 option(BASALT_VULKAN_OFFLOAD "Build optional Vulkan iGPU NVFP4 offload bridge (vk_bridge/ + shaders/)" OFF)
+option(BASALT_HIP_OFFLOAD "Build optional HIP/ROCm iGPU NVFP4 offload bridge (hip_bridge/)" OFF)
 if(BASALT_VULKAN_OFFLOAD)
   find_package(Vulkan REQUIRED)
   find_program(BASALT_GLSLC glslc)
@@ -82,6 +83,25 @@ if(BASALT_VULKAN_OFFLOAD)
     src/core/expert_tier_ram.cpp
     PROPERTIES COMPILE_DEFINITIONS "BASALT_VULKAN_OFFLOAD=1")
   target_compile_definitions(basalt_vk_bridge PUBLIC BASALT_VULKAN_OFFLOAD=1 BASALT_VK_SPV_PATH="${_vk_spv}")
+endif()
+if(BASALT_HIP_OFFLOAD)
+  set(BASALT_HIP_ARCH "gfx1103" CACHE STRING "AMD GPU target architecture for hip_bridge (e.g. gfx1103)")
+  find_program(BASALT_HIPCC hipcc HINTS /opt/rocm/bin REQUIRED)
+  find_library(BASALT_AMDHIP64 amdhip64 HINTS /opt/rocm/lib REQUIRED)
+  set(_hip_obj "${CMAKE_BINARY_DIR}/hip_bridge.o")
+  add_custom_command(OUTPUT "${_hip_obj}"
+    COMMAND "${BASALT_HIPCC}" -O3 --offload-arch=${BASALT_HIP_ARCH} -std=c++20 -fPIC -c
+            "${CMAKE_SOURCE_DIR}/hip_bridge/hip_bridge.hip" -o "${_hip_obj}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/hip_bridge/hip_bridge.hip" "${CMAKE_SOURCE_DIR}/hip_bridge/hip_bridge.hpp"
+    COMMENT "Compiling hip_bridge.hip with hipcc (--offload-arch=${BASALT_HIP_ARCH})")
+  add_custom_target(basalt_hip_obj DEPENDS "${_hip_obj}")
+  add_library(basalt_hip_bridge INTERFACE)
+  add_dependencies(basalt_hip_bridge basalt_hip_obj)
+  target_include_directories(basalt_hip_bridge INTERFACE "${CMAKE_SOURCE_DIR}")
+  target_link_libraries(basalt_hip_bridge INTERFACE "${_hip_obj}" "${BASALT_AMDHIP64}" "-Wl,-rpath,/opt/rocm/lib")
+  target_compile_definitions(basalt_hip_bridge INTERFACE BASALT_HIP_OFFLOAD=1)
+  set_property(SOURCE src/core/expert_source_complement.cpp src/core/expert_source.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS "BASALT_HIP_OFFLOAD=1")
 endif()
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.

@@ -38,6 +38,9 @@
 #include "vk_bridge/vk_bridge.hpp"
 extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long long cpu_f);
 #endif
+#ifdef BASALT_HIP_OFFLOAD
+#include "hip_bridge/hip_bridge.hpp"
+#endif
 
 namespace basalt::core {
 
@@ -375,6 +378,128 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.multi_entries;
         }
     const auto c3 = std::chrono::steady_clock::now();
+#ifdef BASALT_HIP_OFFLOAD
+    if (basalt::hip_bridge::is_hip_offload_enabled()) {
+        static std::atomic<uint64_t> g_hip_dispatches{0};
+        static std::atomic<uint64_t> g_hip_cpu_fallbacks{0};
+        static bool hip_init_attempted = false;
+        static bool hip_ok = false;
+        basalt::hip_bridge::HipBridge& hip_bridge = basalt::hip_bridge::global_hip_bridge();
+        if (!hip_init_attempted) {
+            hip_init_attempted = true;
+            std::atexit([]() {
+                basalt::log::info("basalt", "hip_bridge stats: hip_dispatches=%llu cpu_fallbacks=%llu",
+                                  (unsigned long long) g_hip_dispatches.load(),
+                                  (unsigned long long) g_hip_cpu_fallbacks.load());
+            });
+            std::string herr;
+            hip_ok = hip_bridge.init(herr);
+            if (hip_ok) {
+                basalt::log::info("basalt", "hip_bridge: 2-pass NVFP4 pipeline ready on gfx1103 (normal launch, Wave32, coherent done)");
+            } else {
+                basalt::log::warn("basalt", "hip_bridge: init failed (%s), falling back to CPU", herr.c_str());
+            }
+        }
+        const NativeFmt& fmt = lay.fmt[(size_t) d.layers];
+        const bool is_nvfp4 = (fmt.gu_type == GGML_TYPE_NVFP4 && fmt.up_type == GGML_TYPE_NVFP4 &&
+                               fmt.d_type == GGML_TYPE_NVFP4 && fmt.tail > 0 &&
+                               (fmt.n_embd % 64) == 0 && (fmt.n_ff % 64) == 0);
+        if (hip_ok && is_nvfp4 && !d.prompt) {
+            std::string derr;
+            using HipBatchJob = basalt::hip_bridge::HipBridge::BatchJob;
+            int hip_job[kMaxWindowEntries];
+            int nhip = 0;
+            int fb_job[kMaxWindowEntries];
+            int nfb = 0;
+            const int hip_max_nt = std::min(basalt::hip_bridge::get_hip_max_nt(),
+                                            basalt::hip_bridge::HipBridge::kMaxBatchNt);
+            const int hip_min_k = basalt::hip_bridge::get_hip_min_k();
+            const int hip_min_pairs = basalt::hip_bridge::get_hip_min_pairs();
+            int hip_pairs_total = 0;
+            for (int j = 0; j < njobs; ++j) {
+                const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
+                bool ok = jb.nt >= 1 && jb.nt <= hip_max_nt && jb.blob != nullptr &&
+                          hip_bridge.is_in_arena(jb.blob, (size_t) fmt.bytes);
+                for (int t = 0; ok && t < jb.nt; ++t)
+                    if (jb.nact[t] == nullptr || jb.out[t] == nullptr) ok = false;
+                if (ok && nhip < kMaxWindowEntries) {
+                    hip_job[nhip++] = j;
+                    hip_pairs_total += jb.nt;
+                } else if (nfb < kMaxWindowEntries) {
+                    fb_job[nfb++] = j;
+                }
+            }
+            if (nhip > 0 && (nhip < hip_min_k || hip_pairs_total < hip_min_pairs)) {
+                for (int k = 0; k < nhip && nfb < kMaxWindowEntries; ++k) {
+                    fb_job[nfb++] = hip_job[k];
+                }
+                nhip = 0;
+            } else {
+                for (int k = 0; k < nhip; ++k) {
+                    basalt::hip_bridge::note_hip_job_nt(d.jobs_multi[(size_t) hip_job[k]].nt);
+                }
+            }
+            const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
+            bool fb_ran = false;
+            int i = 0;
+            while (i < nhip) {
+                const int n = std::min(basalt::hip_bridge::HipBridge::kRingSlots, nhip - i);
+                HipBatchJob bj[basalt::hip_bridge::HipBridge::kRingSlots];
+                uint64_t batch_pairs = 0;
+                for (int k = 0; k < n; ++k) {
+                    const ExpertJobMulti& jb = d.jobs_multi[(size_t) hip_job[i + k]];
+                    HipBatchJob job{};
+                    job.slot = k;
+                    job.expert_blob = jb.blob;
+                    job.expert_bytes = (size_t) fmt.bytes;
+                    job.n_embd = (uint32_t) fmt.n_embd;
+                    job.n_ff = (uint32_t) fmt.n_ff;
+                    job.up_off_bytes = (uint32_t) fmt.up_off;
+                    job.down_off_bytes = (uint32_t) fmt.down_off;
+                    job.tail_off_bytes = tail_off;
+                    job.nt = jb.nt;
+                    for (int t = 0; t < jb.nt; ++t) {
+                        job.q8_0_act[t] = jb.nact[t];
+                        job.out[t] = jb.out[t];
+                    }
+                    bj[k] = job;
+                    batch_pairs += (uint64_t) jb.nt;
+                }
+                const bool sub_ok = hip_bridge.submit_expert_2pass_batch(n, bj, derr);
+                if (sub_ok && !fb_ran && nfb > 0) {
+                    fb_ran = true;
+                    for (int k = 0; k < nfb; ++k) {
+                        g_hip_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                        d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&d.jobs_multi[(size_t) fb_job[k]]),
+                                                       1, !d.prompt);
+                    }
+                }
+                if (sub_ok &&
+                    hip_bridge.wait_expert_2pass_batch(n, bj, (uint32_t) fmt.n_embd, derr)) {
+                    g_hip_dispatches.fetch_add(batch_pairs, std::memory_order_relaxed);
+                } else {
+                    g_hip_cpu_fallbacks.fetch_add(batch_pairs, std::memory_order_relaxed);
+                    for (int k = 0; k < n; ++k) {
+                        ExpertJobMulti& fj = d.jobs_multi[(size_t) hip_job[i + k]];
+                        d.pool->run_split_multi_native(fmt, &fj, 1, !d.prompt);
+                    }
+                }
+                i += n;
+            }
+            if (!fb_ran) {
+                for (int k = 0; k < nfb; ++k) {
+                    g_hip_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                    d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&d.jobs_multi[(size_t) fb_job[k]]),
+                                                   1, !d.prompt);
+                }
+            }
+            basalt_hip_write_stats((unsigned long long) g_hip_dispatches.load(std::memory_order_relaxed),
+                                   (unsigned long long) g_hip_cpu_fallbacks.load(std::memory_order_relaxed));
+            goto after_pool_run;
+        }
+        g_hip_cpu_fallbacks.fetch_add((uint64_t) njobs, std::memory_order_relaxed);
+    }
+#endif
 #ifdef BASALT_VULKAN_OFFLOAD
     if (basalt::vk_bridge::is_vk_offload_enabled()) {
         static std::atomic<uint64_t> g_vk_dispatches{0};
@@ -509,7 +634,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
         d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
                                        std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt);
-#ifdef BASALT_VULKAN_OFFLOAD
+#if defined(BASALT_VULKAN_OFFLOAD) || defined(BASALT_HIP_OFFLOAD)
 after_pool_run:
 #endif
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows

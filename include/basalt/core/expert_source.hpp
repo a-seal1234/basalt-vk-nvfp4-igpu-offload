@@ -477,6 +477,7 @@ private:
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;
     bool complement_gtt_ = false;             ///< the arena is one native Vulkan GTT allocation (vk_bridge owns it)
+    bool complement_hip_gtt_ = false;         ///< the arena is one coherent HIP host-mapped allocation (hip_bridge owns it)
     const uint8_t* complement_device_ = nullptr;
     std::vector<uint64_t> complement_slice_at_;
     std::vector<const uint8_t*> complement_slice_dev_;

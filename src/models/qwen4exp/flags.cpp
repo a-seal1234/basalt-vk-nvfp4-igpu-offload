@@ -10,6 +10,9 @@
 #ifdef BASALT_VULKAN_OFFLOAD
 #include "vk_bridge/vk_bridge.hpp"
 #endif
+#ifdef BASALT_HIP_OFFLOAD
+#include "hip_bridge/hip_bridge.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -42,6 +45,9 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         o.host_backend = text;
 #ifdef BASALT_VULKAN_OFFLOAD
         basalt::vk_bridge::set_vk_offload_enabled(o.host_backend == "vulkan");
+#endif
+#ifdef BASALT_HIP_OFFLOAD
+        basalt::hip_bridge::set_hip_offload_enabled(o.host_backend == "hip");
 #endif
         break;
     case Flag::diag_main_card_bits: diag.main_card_bits = true; break;

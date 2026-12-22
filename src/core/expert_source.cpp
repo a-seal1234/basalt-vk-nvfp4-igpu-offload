@@ -38,6 +38,9 @@
 #ifdef BASALT_VULKAN_OFFLOAD
 extern "C" void basalt_free_vk_gtt_arena(void* ptr);
 #endif
+#ifdef BASALT_HIP_OFFLOAD
+extern "C" void basalt_free_hip_gtt_arena(void* ptr);
+#endif
 
 namespace basalt::core {
 
@@ -362,6 +365,13 @@ void FileExpertSource::close() {
     advise_worker_.reset();   // stop and join before clearing the source buffers
     repin_join();
     if (complement_arena_ != nullptr) {
+#ifdef BASALT_HIP_OFFLOAD
+        if (complement_hip_gtt_) {
+            basalt_free_hip_gtt_arena(complement_arena_);
+            complement_arena_ = nullptr;
+            complement_hip_gtt_ = false;
+        } else
+#endif
 #ifdef BASALT_VULKAN_OFFLOAD
         if (complement_gtt_) {
             basalt_free_vk_gtt_arena(complement_arena_);
