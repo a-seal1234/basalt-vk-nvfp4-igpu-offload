@@ -668,6 +668,166 @@ void nvfp4_down_kernel(const ExpertMeta* __restrict__ metas,
 // WG0 polls coherent host ctrl->cmd_seq with exit_flag + idle_timeout_spins safety.
 // All inter-WG barriers use fast device-memory DevSync atomics; only the SINGLE last WG
 // flushes to system scope and publishes ctrl->done_seq.
+__device__ __noinline__
+void heavy_pass1_row(const uint32_t* __restrict__ w_u32,
+                    uint32_t up_off_u32, uint32_t n_ff, uint32_t nb_embd,
+                    uint32_t pair_base, uint32_t row, uint32_t nt,
+                    uint32_t xq_slot_base, uint32_t xd_slot_base,
+                    const uint32_t* __restrict__ x_q,
+                    const float* __restrict__ x_d,
+                    float s_gate, float s_up, uint32_t lane, float* __restrict__ mid_f) {
+    const uint32_t row_stride_e = nb_embd * 9u;
+    const uint32_t xq_tok_stride = nb_embd * 16u;
+    const uint32_t xd_tok_stride = nb_embd * 2u;
+    const uint32_t g_base = row * row_stride_e;
+    const uint32_t u_base = up_off_u32 + row * row_stride_e;
+    float acc_g[8], acc_u[8];
+    #pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+    for (uint32_t ib = lane; ib < nb_embd; ib += 32u) {
+        uint32_t gb = g_base + ib * 9u, ub = u_base + ib * 9u;
+        uint32_t gd = w_u32[gb];
+        uint32_t gq0 = w_u32[gb+1], gq1 = w_u32[gb+2], gq2 = w_u32[gb+3], gq3 = w_u32[gb+4];
+        uint32_t gq4 = w_u32[gb+5], gq5 = w_u32[gb+6], gq6 = w_u32[gb+7], gq7 = w_u32[gb+8];
+        uint32_t ud = w_u32[ub];
+        uint32_t uq0 = w_u32[ub+1], uq1 = w_u32[ub+2], uq2 = w_u32[ub+3], uq3 = w_u32[ub+4];
+        uint32_t uq4 = w_u32[ub+5], uq5 = w_u32[ub+6], uq6 = w_u32[ub+7], uq7 = w_u32[ub+8];
+        float gs0 = decode_ue4m3_x2(gd & 0xFFu), gs1 = decode_ue4m3_x2((gd>>8)&0xFFu);
+        float gs2 = decode_ue4m3_x2((gd>>16)&0xFFu), gs3 = decode_ue4m3_x2((gd>>24)&0xFFu);
+        float us0 = decode_ue4m3_x2(ud & 0xFFu), us1 = decode_ue4m3_x2((ud>>8)&0xFFu);
+        float us2 = decode_ue4m3_x2((ud>>16)&0xFFu), us3 = decode_ue4m3_x2((ud>>24)&0xFFu);
+        uint32_t ib_x = ib * 16u, ib_xd = ib * 2u;
+        uint32_t gw0, gw1, gw2, gw3, uw0, uw1, uw2, uw3;
+        unpack_pair_e2m1(gq0,gq1,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq0,uq1,uw0,uw1,uw2,uw3);
+        for (uint32_t t = 0u; t < nt; ++t) {
+            float xd0 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd];
+            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x;
+            acc_g[t] += (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs0*xd0);
+            acc_u[t] += (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us0*xd0);
+        }
+        unpack_pair_e2m1(gq2,gq3,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq2,uq3,uw0,uw1,uw2,uw3);
+        for (uint32_t t = 0u; t < nt; ++t) {
+            float xd0 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd];
+            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x + 4u;
+            acc_g[t] += (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs1*xd0);
+            acc_u[t] += (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us1*xd0);
+        }
+        unpack_pair_e2m1(gq4,gq5,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq4,uq5,uw0,uw1,uw2,uw3);
+        for (uint32_t t = 0u; t < nt; ++t) {
+            float xd1 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd + 1u];
+            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x + 8u;
+            acc_g[t] += (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs2*xd1);
+            acc_u[t] += (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us2*xd1);
+        }
+        unpack_pair_e2m1(gq6,gq7,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq6,uq7,uw0,uw1,uw2,uw3);
+        for (uint32_t t = 0u; t < nt; ++t) {
+            float xd1 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd + 1u];
+            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x + 12u;
+            acc_g[t] += (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs3*xd1);
+            acc_u[t] += (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us3*xd1);
+        }
+    }
+    for (uint32_t t = 0u; t < nt; ++t) {
+        float g = sg_reduce_sum_32(acc_g[t]), u = sg_reduce_sum_32(acc_u[t]);
+        if (lane == 0u) {
+            float gs = g * s_gate, us = u * s_up;
+            mid_f[(pair_base + t) * n_ff + row] = (gs / (1.0f + expf(-gs))) * us;
+        }
+    }
+}
+
+__device__ __noinline__
+void pass1_nt1_row(const uint32_t* __restrict__ w_u32, uint32_t up_off_u32, uint32_t n_ff, uint32_t nb_embd,
+                   uint32_t pair_base, uint32_t row, uint32_t xq_slot_base, uint32_t xd_slot_base,
+                   const uint32_t* __restrict__ x_q, const float* __restrict__ x_d,
+                   float s_gate, float s_up, uint32_t lane, float* __restrict__ mid_f) {
+    const uint32_t row_stride_e = nb_embd * 9u;
+    const uint32_t g_base = row * row_stride_e;
+    const uint32_t u_base = up_off_u32 + row * row_stride_e;
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint32_t ib = lane; ib < nb_embd; ib += 32u) {
+        uint32_t gb = g_base + ib * 9u, ub = u_base + ib * 9u;
+        uint32_t gd = w_u32[gb];
+        uint32_t gq0 = w_u32[gb+1], gq1 = w_u32[gb+2], gq2 = w_u32[gb+3], gq3 = w_u32[gb+4];
+        uint32_t gq4 = w_u32[gb+5], gq5 = w_u32[gb+6], gq6 = w_u32[gb+7], gq7 = w_u32[gb+8];
+        uint32_t ud = w_u32[ub];
+        uint32_t uq0 = w_u32[ub+1], uq1 = w_u32[ub+2], uq2 = w_u32[ub+3], uq3 = w_u32[ub+4];
+        uint32_t uq4 = w_u32[ub+5], uq5 = w_u32[ub+6], uq6 = w_u32[ub+7], uq7 = w_u32[ub+8];
+        float gs0 = decode_ue4m3_x2(gd & 0xFFu), gs1 = decode_ue4m3_x2((gd>>8)&0xFFu);
+        float gs2 = decode_ue4m3_x2((gd>>16)&0xFFu), gs3 = decode_ue4m3_x2((gd>>24)&0xFFu);
+        float us0 = decode_ue4m3_x2(ud & 0xFFu), us1 = decode_ue4m3_x2((ud>>8)&0xFFu);
+        float us2 = decode_ue4m3_x2((ud>>16)&0xFFu), us3 = decode_ue4m3_x2((ud>>24)&0xFFu);
+        uint32_t xb = xq_slot_base + ib * 16u;
+        float xd0 = x_d[xd_slot_base + ib * 2u], xd1 = x_d[xd_slot_base + ib * 2u + 1u];
+        const uint4 xA = *reinterpret_cast<const uint4*>(x_q + xb + 0u);
+        const uint4 xB = *reinterpret_cast<const uint4*>(x_q + xb + 4u);
+        const uint4 xC = *reinterpret_cast<const uint4*>(x_q + xb + 8u);
+        const uint4 xD = *reinterpret_cast<const uint4*>(x_q + xb + 12u);
+        int g0 = dot_nibble_word(gq0,xA.x,false)+dot_nibble_word(gq1,xA.y,false)+dot_nibble_word(gq0,xA.z,true)+dot_nibble_word(gq1,xA.w,true);
+        int g1 = dot_nibble_word(gq2,xB.x,false)+dot_nibble_word(gq3,xB.y,false)+dot_nibble_word(gq2,xB.z,true)+dot_nibble_word(gq3,xB.w,true);
+        int g2 = dot_nibble_word(gq4,xC.x,false)+dot_nibble_word(gq5,xC.y,false)+dot_nibble_word(gq4,xC.z,true)+dot_nibble_word(gq5,xC.w,true);
+        int g3 = dot_nibble_word(gq6,xD.x,false)+dot_nibble_word(gq7,xD.y,false)+dot_nibble_word(gq6,xD.z,true)+dot_nibble_word(gq7,xD.w,true);
+        int u0 = dot_nibble_word(uq0,xA.x,false)+dot_nibble_word(uq1,xA.y,false)+dot_nibble_word(uq0,xA.z,true)+dot_nibble_word(uq1,xA.w,true);
+        int u1 = dot_nibble_word(uq2,xB.x,false)+dot_nibble_word(uq3,xB.y,false)+dot_nibble_word(uq2,xB.z,true)+dot_nibble_word(uq3,xB.w,true);
+        int u2 = dot_nibble_word(uq4,xC.x,false)+dot_nibble_word(uq5,xC.y,false)+dot_nibble_word(uq4,xC.z,true)+dot_nibble_word(uq5,xC.w,true);
+        int u3 = dot_nibble_word(uq6,xD.x,false)+dot_nibble_word(uq7,xD.y,false)+dot_nibble_word(uq6,xD.z,true)+dot_nibble_word(uq7,xD.w,true);
+        acc_g += (float)g0*(gs0*xd0)+(float)g1*(gs1*xd0)+(float)g2*(gs2*xd1)+(float)g3*(gs3*xd1);
+        acc_u += (float)u0*(us0*xd0)+(float)u1*(us1*xd0)+(float)u2*(us2*xd1)+(float)u3*(us3*xd1);
+    }
+    float g = sg_reduce_sum_32(acc_g), u = sg_reduce_sum_32(acc_u);
+    if (lane == 0u) {
+        float gs = g * s_gate, us = u * s_up;
+        mid_f[pair_base * n_ff + row] = (gs / (1.0f + expf(-gs))) * us;
+    }
+}
+__device__ __noinline__
+void heavy_pass2_cell(uint32_t q0,uint32_t q1,uint32_t q2,uint32_t q3,uint32_t q4,uint32_t q5,uint32_t q6,uint32_t q7,
+                      float s0,float s1,float s2,float s3,
+                      const float* __restrict__ mid_f, uint32_t mid_base, uint32_t n_ff, uint32_t nt,
+                      uint32_t pair_base, uint32_t row, uint32_t n_embd, bool is_active, uint32_t ib, uint32_t nb_ff,
+                      uint32_t lane, float s_down, float* __restrict__ out_y) {
+    float acc[8];
+    #pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    if (is_active) {
+        uint32_t ib_off = ib * 64u;
+        eval_subblock_nt(q0,q1,s0,mid_f,mid_base,ib_off+0u, n_ff,nt,acc,true);
+        eval_subblock_nt(q2,q3,s1,mid_f,mid_base,ib_off+16u,n_ff,nt,acc,false);
+        eval_subblock_nt(q4,q5,s2,mid_f,mid_base,ib_off+32u,n_ff,nt,acc,false);
+        eval_subblock_nt(q6,q7,s3,mid_f,mid_base,ib_off+48u,n_ff,nt,acc,false);
+    }
+    for (uint32_t t = 0u; t < nt; ++t) {
+        float v = acc[t], o;
+        o=__shfl(v,min(lane+8u,31u),32); if(is_active&&ib+8u<nb_ff) v+=o;
+        o=__shfl(v,min(lane+4u,31u),32); if(is_active&&ib+4u<nb_ff) v+=o;
+        o=__shfl(v,min(lane+2u,31u),32); if(is_active&&ib+2u<nb_ff) v+=o;
+        o=__shfl(v,min(lane+1u,31u),32); if(is_active&&ib+1u<nb_ff) v+=o;
+        if (is_active && ib == 0u) out_y[(pair_base + t) * n_embd + row] = v * s_down;
+    }
+}
+
+__device__ __noinline__
+void pass2_nt1_cell(uint32_t q0,uint32_t q1,uint32_t q2,uint32_t q3,uint32_t q4,uint32_t q5,uint32_t q6,uint32_t q7,
+                    float s0,float s1,float s2,float s3,
+                    const float* __restrict__ mid_f, uint32_t mid_base, uint32_t n_embd,
+                    uint32_t pair_base, uint32_t row, bool is_active, uint32_t ib, uint32_t nb_ff,
+                    uint32_t lane, float s_down, float* __restrict__ out_y) {
+    float v = 0.0f;
+    if (is_active) {
+        const float4* mf4 = reinterpret_cast<const float4*>(mid_f + mid_base + ib * 64u);
+        float v0 = dot_qs_f4(q0,mf4[0],false)+dot_qs_f4(q1,mf4[1],false)+dot_qs_f4(q0,mf4[2],true)+dot_qs_f4(q1,mf4[3],true);
+        float v1 = dot_qs_f4(q2,mf4[4],false)+dot_qs_f4(q3,mf4[5],false)+dot_qs_f4(q2,mf4[6],true)+dot_qs_f4(q3,mf4[7],true);
+        float v2 = dot_qs_f4(q4,mf4[8],false)+dot_qs_f4(q5,mf4[9],false)+dot_qs_f4(q4,mf4[10],true)+dot_qs_f4(q5,mf4[11],true);
+        float v3 = dot_qs_f4(q6,mf4[12],false)+dot_qs_f4(q7,mf4[13],false)+dot_qs_f4(q6,mf4[14],true)+dot_qs_f4(q7,mf4[15],true);
+        v = v0*s0 + v1*s1 + v2*s2 + v3*s3;
+    }
+    float o;
+    o=__shfl(v,min(lane+8u,31u),32); if(is_active&&ib+8u<nb_ff) v+=o;
+    o=__shfl(v,min(lane+4u,31u),32); if(is_active&&ib+4u<nb_ff) v+=o;
+    o=__shfl(v,min(lane+2u,31u),32); if(is_active&&ib+2u<nb_ff) v+=o;
+    o=__shfl(v,min(lane+1u,31u),32); if(is_active&&ib+1u<nb_ff) v+=o;
+    if (is_active && ib == 0u) out_y[pair_base * n_embd + row] = v * s_down;
+}
 __global__ __launch_bounds__(128, 4)
 void persistent_doorbell_kernel(DoneCtrl* ctrl,
                                 DevSync* ds,
@@ -762,113 +922,22 @@ void persistent_doorbell_kernel(DoneCtrl* ctrl,
         const uint32_t cur_seq = s_seq;
 
         // ---- Pass 1: gate/up + SwiGLU ----
-        const uint32_t row_stride_e = nb_embd * 9u;
-        const uint32_t xq_tok_stride = nb_embd * 16u;
-        const uint32_t xd_tok_stride = nb_embd * 2u;
         for (uint32_t slot = 0u; slot < num_active; ++slot) {
             const ExpertMeta meta = metas[slot];
             const uint32_t* __restrict__ w_u32 = meta.w_u32;
             const uint32_t nt = (meta.nt == 0u) ? 1u : (meta.nt > 8u ? 8u : meta.nt);
             const uint32_t pair_base = meta.pair_base;
-            const uint32_t xq_slot_base = pair_base * xq_tok_stride;
-            const uint32_t xd_slot_base = pair_base * xd_tok_stride;
+            const uint32_t xq_slot_base = pair_base * (nb_embd * 16u);
+            const uint32_t xd_slot_base = pair_base * (nb_embd * 2u);
             const float s_gate = __uint_as_float(w_u32[meta.tail_off_u32]);
             const float s_up   = __uint_as_float(w_u32[meta.tail_off_u32 + 1u]);
-
             for (uint32_t row = global_sg; row < n_ff; row += total_sg) {
-                const uint32_t g_base = row * row_stride_e;
-                const uint32_t u_base = meta.up_off_u32 + row * row_stride_e;
                 if (nt == 1u) {
-                    float acc_g = 0.0f, acc_u = 0.0f;
-                    for (uint32_t ib = lane; ib < nb_embd; ib += 32u) {
-                        uint32_t gb = g_base + ib * 9u, ub = u_base + ib * 9u;
-                        uint32_t gd = w_u32[gb];
-                        uint32_t gq0 = w_u32[gb+1], gq1 = w_u32[gb+2], gq2 = w_u32[gb+3], gq3 = w_u32[gb+4];
-                        uint32_t gq4 = w_u32[gb+5], gq5 = w_u32[gb+6], gq6 = w_u32[gb+7], gq7 = w_u32[gb+8];
-                        uint32_t ud = w_u32[ub];
-                        uint32_t uq0 = w_u32[ub+1], uq1 = w_u32[ub+2], uq2 = w_u32[ub+3], uq3 = w_u32[ub+4];
-                        uint32_t uq4 = w_u32[ub+5], uq5 = w_u32[ub+6], uq6 = w_u32[ub+7], uq7 = w_u32[ub+8];
-                        float gs0 = decode_ue4m3_x2(gd & 0xFFu), gs1 = decode_ue4m3_x2((gd>>8)&0xFFu);
-                        float gs2 = decode_ue4m3_x2((gd>>16)&0xFFu), gs3 = decode_ue4m3_x2((gd>>24)&0xFFu);
-                        float us0 = decode_ue4m3_x2(ud & 0xFFu), us1 = decode_ue4m3_x2((ud>>8)&0xFFu);
-                        float us2 = decode_ue4m3_x2((ud>>16)&0xFFu), us3 = decode_ue4m3_x2((ud>>24)&0xFFu);
-                        uint32_t xb = xq_slot_base + ib * 16u;
-                        float xd0 = x_d[xd_slot_base + ib * 2u], xd1 = x_d[xd_slot_base + ib * 2u + 1u];
-                        const uint4 xA = *reinterpret_cast<const uint4*>(x_q + xb + 0u);
-                        const uint4 xB = *reinterpret_cast<const uint4*>(x_q + xb + 4u);
-                        const uint4 xC = *reinterpret_cast<const uint4*>(x_q + xb + 8u);
-                        const uint4 xD = *reinterpret_cast<const uint4*>(x_q + xb + 12u);
-                        int g0 = dot_nibble_word(gq0,xA.x,false)+dot_nibble_word(gq1,xA.y,false)+dot_nibble_word(gq0,xA.z,true)+dot_nibble_word(gq1,xA.w,true);
-                        int g1 = dot_nibble_word(gq2,xB.x,false)+dot_nibble_word(gq3,xB.y,false)+dot_nibble_word(gq2,xB.z,true)+dot_nibble_word(gq3,xB.w,true);
-                        int g2 = dot_nibble_word(gq4,xC.x,false)+dot_nibble_word(gq5,xC.y,false)+dot_nibble_word(gq4,xC.z,true)+dot_nibble_word(gq5,xC.w,true);
-                        int g3 = dot_nibble_word(gq6,xD.x,false)+dot_nibble_word(gq7,xD.y,false)+dot_nibble_word(gq6,xD.z,true)+dot_nibble_word(gq7,xD.w,true);
-                        int u0 = dot_nibble_word(uq0,xA.x,false)+dot_nibble_word(uq1,xA.y,false)+dot_nibble_word(uq0,xA.z,true)+dot_nibble_word(uq1,xA.w,true);
-                        int u1 = dot_nibble_word(uq2,xB.x,false)+dot_nibble_word(uq3,xB.y,false)+dot_nibble_word(uq2,xB.z,true)+dot_nibble_word(uq3,xB.w,true);
-                        int u2 = dot_nibble_word(uq4,xC.x,false)+dot_nibble_word(uq5,xC.y,false)+dot_nibble_word(uq4,xC.z,true)+dot_nibble_word(uq5,xC.w,true);
-                        int u3 = dot_nibble_word(uq6,xD.x,false)+dot_nibble_word(uq7,xD.y,false)+dot_nibble_word(uq6,xD.z,true)+dot_nibble_word(uq7,xD.w,true);
-                        acc_g += (float)g0*(gs0*xd0)+(float)g1*(gs1*xd0)+(float)g2*(gs2*xd1)+(float)g3*(gs3*xd1);
-                        acc_u += (float)u0*(us0*xd0)+(float)u1*(us1*xd0)+(float)u2*(us2*xd1)+(float)u3*(us3*xd1);
-                    }
-                    float g = sg_reduce_sum_32(acc_g), u = sg_reduce_sum_32(acc_u);
-                    if (lane == 0u) {
-                        float gs = g * s_gate, us = u * s_up;
-                        mid_f[pair_base * n_ff + row] = (gs / (1.0f + expf(-gs))) * us;
-                    }
+                    pass1_nt1_row(w_u32, meta.up_off_u32, n_ff, nb_embd, pair_base, row,
+                                  xq_slot_base, xd_slot_base, x_q, x_d, s_gate, s_up, lane, mid_f);
                 } else {
-                    float acc_g[8], acc_u[8];
-                    #pragma unroll
-                    for (uint32_t t = 0u; t < 8u; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
-                    for (uint32_t ib = lane; ib < nb_embd; ib += 32u) {
-                        uint32_t gb = g_base + ib * 9u, ub = u_base + ib * 9u;
-                        uint32_t gd = w_u32[gb];
-                        uint32_t gq0 = w_u32[gb+1], gq1 = w_u32[gb+2], gq2 = w_u32[gb+3], gq3 = w_u32[gb+4];
-                        uint32_t gq4 = w_u32[gb+5], gq5 = w_u32[gb+6], gq6 = w_u32[gb+7], gq7 = w_u32[gb+8];
-                        uint32_t ud = w_u32[ub];
-                        uint32_t uq0 = w_u32[ub+1], uq1 = w_u32[ub+2], uq2 = w_u32[ub+3], uq3 = w_u32[ub+4];
-                        uint32_t uq4 = w_u32[ub+5], uq5 = w_u32[ub+6], uq6 = w_u32[ub+7], uq7 = w_u32[ub+8];
-                        float gs0 = decode_ue4m3_x2(gd&0xFFu), gs1 = decode_ue4m3_x2((gd>>8)&0xFFu);
-                        float gs2 = decode_ue4m3_x2((gd>>16)&0xFFu), gs3 = decode_ue4m3_x2((gd>>24)&0xFFu);
-                        float us0 = decode_ue4m3_x2(ud&0xFFu), us1 = decode_ue4m3_x2((ud>>8)&0xFFu);
-                        float us2 = decode_ue4m3_x2((ud>>16)&0xFFu), us3 = decode_ue4m3_x2((ud>>24)&0xFFu);
-                        uint32_t ib_x = ib * 16u, ib_xd = ib * 2u;
-                        float blk_g[8], blk_u[8];
-                        uint32_t gw0, gw1, gw2, gw3, uw0, uw1, uw2, uw3;
-                        unpack_pair_e2m1(gq0,gq1,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq0,uq1,uw0,uw1,uw2,uw3);
-                        for (uint32_t t = 0u; t < nt; ++t) {
-                            float xd0 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd];
-                            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x;
-                            blk_g[t] = (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs0*xd0);
-                            blk_u[t] = (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us0*xd0);
-                        }
-                        unpack_pair_e2m1(gq2,gq3,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq2,uq3,uw0,uw1,uw2,uw3);
-                        for (uint32_t t = 0u; t < nt; ++t) {
-                            float xd0 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd];
-                            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x + 4u;
-                            blk_g[t] += (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs1*xd0);
-                            blk_u[t] += (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us1*xd0);
-                        }
-                        unpack_pair_e2m1(gq4,gq5,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq4,uq5,uw0,uw1,uw2,uw3);
-                        for (uint32_t t = 0u; t < nt; ++t) {
-                            float xd1 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd + 1u];
-                            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x + 8u;
-                            blk_g[t] += (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs2*xd1);
-                            blk_u[t] += (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us2*xd1);
-                        }
-                        unpack_pair_e2m1(gq6,gq7,gw0,gw1,gw2,gw3); unpack_pair_e2m1(uq6,uq7,uw0,uw1,uw2,uw3);
-                        for (uint32_t t = 0u; t < nt; ++t) {
-                            float xd1 = x_d[xd_slot_base + t*xd_tok_stride + ib_xd + 1u];
-                            uint32_t xb = xq_slot_base + t*xq_tok_stride + ib_x + 12u;
-                            acc_g[t] += blk_g[t] + (float)dot_packed_pair(gw0,gw1,gw2,gw3,x_q,xb)*(gs3*xd1);
-                            acc_u[t] += blk_u[t] + (float)dot_packed_pair(uw0,uw1,uw2,uw3,x_q,xb)*(us3*xd1);
-                        }
-                    }
-                    for (uint32_t t = 0u; t < nt; ++t) {
-                        float g = sg_reduce_sum_32(acc_g[t]), u = sg_reduce_sum_32(acc_u[t]);
-                        if (lane == 0u) {
-                            float gs = g * s_gate, us = u * s_up;
-                            mid_f[(pair_base + t) * n_ff + row] = (gs / (1.0f + expf(-gs))) * us;
-                        }
-                    }
+                    heavy_pass1_row(w_u32, meta.up_off_u32, n_ff, nb_embd, pair_base, row, nt,
+                                    xq_slot_base, xd_slot_base, x_q, x_d, s_gate, s_up, lane, mid_f);
                 }
             }
         }
@@ -886,7 +955,6 @@ void persistent_doorbell_kernel(DoneCtrl* ctrl,
         __syncthreads();
 
         // ---- Pass 2: down (Wave32 3-row/sg packing when nb_ff <= 10) ----
-        const uint32_t row_stride_f = nb_ff * 9u;
         for (uint32_t slot = 0u; slot < num_active; ++slot) {
             const ExpertMeta meta = metas[slot];
             const uint32_t* __restrict__ w_u32 = meta.w_u32;
@@ -894,7 +962,7 @@ void persistent_doorbell_kernel(DoneCtrl* ctrl,
             const uint32_t pair_base = meta.pair_base;
             const uint32_t mid_base = pair_base * n_ff;
             const float s_down = __uint_as_float(w_u32[meta.tail_off_u32 + 2u]);
-
+            const uint32_t row_stride_f = nb_ff * 9u;
             if (nb_ff <= 10u && nb_ff > 0u) {
                 const uint32_t local_row = lane / nb_ff;
                 const uint32_t ib = lane - local_row * nb_ff;
@@ -912,40 +980,11 @@ void persistent_doorbell_kernel(DoneCtrl* ctrl,
                         s2 = decode_ue4m3_f((dw>>16)&0xFFu); s3 = decode_ue4m3_f((dw>>24)&0xFFu);
                     }
                     if (nt == 1u) {
-                        float v = 0.0f;
-                        if (is_active) {
-                            const float4* mf4 = reinterpret_cast<const float4*>(mid_f + mid_base + ib * 64u);
-                            float v0 = dot_qs_f4(q0,mf4[0],false)+dot_qs_f4(q1,mf4[1],false)+dot_qs_f4(q0,mf4[2],true)+dot_qs_f4(q1,mf4[3],true);
-                            float v1 = dot_qs_f4(q2,mf4[4],false)+dot_qs_f4(q3,mf4[5],false)+dot_qs_f4(q2,mf4[6],true)+dot_qs_f4(q3,mf4[7],true);
-                            float v2 = dot_qs_f4(q4,mf4[8],false)+dot_qs_f4(q5,mf4[9],false)+dot_qs_f4(q4,mf4[10],true)+dot_qs_f4(q5,mf4[11],true);
-                            float v3 = dot_qs_f4(q6,mf4[12],false)+dot_qs_f4(q7,mf4[13],false)+dot_qs_f4(q6,mf4[14],true)+dot_qs_f4(q7,mf4[15],true);
-                            v = v0*s0 + v1*s1 + v2*s2 + v3*s3;
-                        }
-                        float o;
-                        o=__shfl(v,min(lane+8u,31u),32); if(is_active&&ib+8u<nb_ff) v+=o;
-                        o=__shfl(v,min(lane+4u,31u),32); if(is_active&&ib+4u<nb_ff) v+=o;
-                        o=__shfl(v,min(lane+2u,31u),32); if(is_active&&ib+2u<nb_ff) v+=o;
-                        o=__shfl(v,min(lane+1u,31u),32); if(is_active&&ib+1u<nb_ff) v+=o;
-                        if (is_active && ib == 0u) out_y[pair_base * n_embd + row] = v * s_down;
+                        pass2_nt1_cell(q0,q1,q2,q3,q4,q5,q6,q7,s0,s1,s2,s3,
+                                       mid_f,mid_base,n_embd,pair_base,row,is_active,ib,nb_ff,lane,s_down,out_y);
                     } else {
-                        float acc[8];
-                        #pragma unroll
-                        for (uint32_t t = 0u; t < 8u; ++t) acc[t] = 0.0f;
-                        if (is_active) {
-                            uint32_t ib_off = ib * 64u;
-                            eval_subblock_nt(q0,q1,s0,mid_f,mid_base,ib_off+0u, n_ff,nt,acc,true);
-                            eval_subblock_nt(q2,q3,s1,mid_f,mid_base,ib_off+16u,n_ff,nt,acc,false);
-                            eval_subblock_nt(q4,q5,s2,mid_f,mid_base,ib_off+32u,n_ff,nt,acc,false);
-                            eval_subblock_nt(q6,q7,s3,mid_f,mid_base,ib_off+48u,n_ff,nt,acc,false);
-                        }
-                        for (uint32_t t = 0u; t < nt; ++t) {
-                            float v = acc[t], o;
-                            o=__shfl(v,min(lane+8u,31u),32); if(is_active&&ib+8u<nb_ff) v+=o;
-                            o=__shfl(v,min(lane+4u,31u),32); if(is_active&&ib+4u<nb_ff) v+=o;
-                            o=__shfl(v,min(lane+2u,31u),32); if(is_active&&ib+2u<nb_ff) v+=o;
-                            o=__shfl(v,min(lane+1u,31u),32); if(is_active&&ib+1u<nb_ff) v+=o;
-                            if (is_active && ib == 0u) out_y[(pair_base + t) * n_embd + row] = v * s_down;
-                        }
+                        heavy_pass2_cell(q0,q1,q2,q3,q4,q5,q6,q7,s0,s1,s2,s3,
+                                         mid_f,mid_base,n_ff,nt,pair_base,row,n_embd,is_active,ib,nb_ff,lane,s_down,out_y);
                     }
                 }
             }
