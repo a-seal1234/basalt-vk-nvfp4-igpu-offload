@@ -14,6 +14,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+static inline void cpu_pause() { _mm_pause(); }
+#else
+static inline void cpu_pause() { std::this_thread::yield(); }
+#endif
+
 namespace basalt::vk_bridge {
 
 namespace {
@@ -130,6 +137,14 @@ struct VkBridge::Impl {
     // One command buffer + fence for a whole layer's batched 2-pass dispatch (K jobs, ONE vkQueueSubmit).
     VkCommandBuffer batch_cmd = VK_NULL_HANDLE;
     VkFence batch_fence = VK_NULL_HANDLE;
+
+    // Native Vulkan GTT HOST_COHERENT done flag (4 bytes) for fence_spin=2.
+    VkBuffer batch_done_buf = VK_NULL_HANDLE;
+    VkDeviceMemory batch_done_mem = VK_NULL_HANDLE;
+    volatile uint32_t* batch_done_ptr = nullptr;
+    uint32_t batch_done_seq = 0;
+    bool batch_done_active = false;
+    uint32_t batch_done_expected = 0;
 
     // Calibrated GPU timestamps for the batched 2-pass path (optional; never fails init).
     bool ts_ok = false;
@@ -810,6 +825,18 @@ void VkBridge::shutdown() {
             if (s.fence != VK_NULL_HANDLE) vkDestroyFence(impl_->device, s.fence, nullptr);
         }
         if (impl_->batch_fence != VK_NULL_HANDLE) vkDestroyFence(impl_->device, impl_->batch_fence, nullptr);
+        if (impl_->batch_done_mem != VK_NULL_HANDLE) {
+            vkUnmapMemory(impl_->device, impl_->batch_done_mem);
+            impl_->batch_done_ptr = nullptr;
+        }
+        if (impl_->batch_done_buf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(impl_->device, impl_->batch_done_buf, nullptr);
+            impl_->batch_done_buf = VK_NULL_HANDLE;
+        }
+        if (impl_->batch_done_mem != VK_NULL_HANDLE) {
+            vkFreeMemory(impl_->device, impl_->batch_done_mem, nullptr);
+            impl_->batch_done_mem = VK_NULL_HANDLE;
+        }
         if (impl_->ts_pool != VK_NULL_HANDLE) vkDestroyQueryPool(impl_->device, impl_->ts_pool, nullptr);
         if (impl_->dpool_ring != VK_NULL_HANDLE) vkDestroyDescriptorPool(impl_->device, impl_->dpool_ring, nullptr);
         for (auto& kv : impl_->zc_cache) impl_->destroy_buf(kv.second);
@@ -855,6 +882,7 @@ std::atomic<bool> g_vk_offload_enabled{false};
 std::atomic<int> g_vk_no_spin{-1};
 std::atomic<int> g_vk_max_nt{8};
 std::atomic<bool> g_vk_ts_enabled{false};
+std::atomic<int> g_vk_fence_spin{2};
 
 float fp16_to_fp32(uint16_t h) {
     uint32_t sign = static_cast<uint32_t>(h >> 15) & 1u;
@@ -1171,6 +1199,41 @@ bool VkBridge::init_2pass(const std::string& gate_up_spv, const std::string& dow
         vkAllocateCommandBuffers(impl_->device, &bcba, &impl_->batch_cmd);
         VkFenceCreateInfo bfci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         vkCreateFence(impl_->device, &bfci, nullptr, &impl_->batch_fence);
+
+        // Optional native GTT HOST_COHERENT done flag (never fails init).
+        VkBufferCreateInfo dbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 4096,
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (vkCreateBuffer(impl_->device, &dbci, nullptr, &impl_->batch_done_buf) == VK_SUCCESS) {
+            VkMemoryRequirements dreq{};
+            vkGetBufferMemoryRequirements(impl_->device, impl_->batch_done_buf, &dreq);
+            uint32_t dmt = find_mem_type(impl_->mem_props, dreq.memoryTypeBits,
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            if (dmt == UINT32_MAX) {
+                dmt = find_mem_type(impl_->mem_props, dreq.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            }
+            if (dmt != UINT32_MAX) {
+                VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dreq.size, dmt};
+                if (vkAllocateMemory(impl_->device, &dmai, nullptr, &impl_->batch_done_mem) == VK_SUCCESS &&
+                    vkBindBufferMemory(impl_->device, impl_->batch_done_buf, impl_->batch_done_mem, 0) == VK_SUCCESS) {
+                    void* mp = nullptr;
+                    if (vkMapMemory(impl_->device, impl_->batch_done_mem, 0, 4096, 0, &mp) == VK_SUCCESS) {
+                        std::memset(mp, 0, 4096);
+                        impl_->batch_done_ptr = reinterpret_cast<volatile uint32_t*>(mp);
+                    }
+                }
+            }
+            if (!impl_->batch_done_ptr) {
+                if (impl_->batch_done_buf != VK_NULL_HANDLE) vkDestroyBuffer(impl_->device, impl_->batch_done_buf, nullptr);
+                if (impl_->batch_done_mem != VK_NULL_HANDLE) vkFreeMemory(impl_->device, impl_->batch_done_mem, nullptr);
+                impl_->batch_done_buf = VK_NULL_HANDLE;
+                impl_->batch_done_mem = VK_NULL_HANDLE;
+            }
+        }
         if (impl_->ts_ok) {
             VkQueryPoolCreateInfo qpci{};
             qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -1434,6 +1497,13 @@ struct SlotTiming {
     std::atomic<long long> ts_gpu_idle_before_wait_ns{0};
     std::atomic<long long> ts_gpu_total_ns{0};
     std::atomic<unsigned long long> ts_bytes{0};
+    std::atomic<unsigned long long> cb_reset_ns{0};
+    std::atomic<unsigned long long> cb_begin_ns{0};
+    std::atomic<unsigned long long> cb_record_ns{0};
+    std::atomic<unsigned long long> cb_end_ns{0};
+    std::atomic<unsigned long long> fence_reset_ns{0};
+    std::atomic<unsigned long long> vk_submit_ns{0};
+    std::atomic<unsigned long long> spin_iters{0};
 };
 SlotTiming g_slot_timing;
 } // namespace
@@ -1697,12 +1767,27 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     }
 
     const bool do_ts = impl_->ts_ok && impl_->ts_pool != VK_NULL_HANDLE && is_vk_ts_enabled();
+    const int spin_mode = get_vk_fence_spin();
+    const bool do_done_flag = (spin_mode == 2) && (impl_->batch_done_ptr != nullptr);
+    if (impl_->batch_done_active) {
+        // Ensure the previous submit's fence is signaled before resetting batch_cmd / batch_fence.
+        vkWaitForFences(impl_->device, 1, &impl_->batch_fence, VK_TRUE, UINT64_MAX);
+        impl_->batch_done_active = false;
+    }
+    uint32_t done_seq = 0;
+    if (do_done_flag) {
+        done_seq = ++impl_->batch_done_seq;
+        if (done_seq == 0) done_seq = ++impl_->batch_done_seq;
+    }
     uint64_t total_bytes = 0;
     for (int k = 0; k < n; ++k) total_bytes += static_cast<uint64_t>(jobs[k].expert_bytes);
 
+    const int64_t ts_rst0 = now_mono_ns();
     vkResetCommandBuffer(impl_->batch_cmd, 0);
+    const int64_t ts_beg0 = now_mono_ns();
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
     vkBeginCommandBuffer(impl_->batch_cmd, &bi);
+    const int64_t ts_rec0 = now_mono_ns();
     if (do_ts) {
         vkCmdResetQueryPool(impl_->batch_cmd, impl_->ts_pool, 0, 3);
         vkCmdWriteTimestamp(impl_->batch_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, impl_->ts_pool, 0);
@@ -1735,22 +1820,41 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     if (do_ts) {
         vkCmdWriteTimestamp(impl_->batch_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->ts_pool, 2);
     }
+    if (do_done_flag) {
+        VkMemoryBarrier mb_done{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(impl_->batch_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb_done, 0, nullptr, 0, nullptr);
+        vkCmdFillBuffer(impl_->batch_cmd, impl_->batch_done_buf, 0, 4, done_seq);
+        VkMemoryBarrier mb_host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(impl_->batch_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb_host, 0, nullptr, 0, nullptr);
+    }
+    const int64_t ts_end0 = now_mono_ns();
     vkEndCommandBuffer(impl_->batch_cmd);
+    const int64_t ts_end1 = now_mono_ns();
     const auto t_prep_end = std::chrono::steady_clock::now();
 
+    const int64_t ts_frst0 = now_mono_ns();
     vkResetFences(impl_->device, 1, &impl_->batch_fence);
+    const int64_t ts_frst1 = now_mono_ns();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &impl_->batch_cmd, 0, nullptr};
     const auto t_sub0 = std::chrono::steady_clock::now();
+    const int64_t ts_qsub0 = now_mono_ns();
     VkResult r_sub = vkQueueSubmit(impl_->queue, 1, &si, impl_->batch_fence);
     const int64_t t_sub_ret = now_mono_ns();
     const auto t_sub1 = std::chrono::steady_clock::now();
     if (r_sub != VK_SUCCESS) {
         impl_->batch_ts_active = false;
+        impl_->batch_done_active = false;
         err = "Batch submit failed";
         return false;
     }
     impl_->t_submit_ret_ns = t_sub_ret;
     impl_->batch_ts_active = do_ts;
+    impl_->batch_done_active = do_done_flag;
+    impl_->batch_done_expected = done_seq;
     impl_->batch_bytes = total_bytes;
     const auto total_prep_us =
         std::chrono::duration_cast<std::chrono::microseconds>(t_prep_end - t0).count() -
@@ -1762,6 +1866,18 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     g_slot_timing.copy_us.fetch_add(copy_acc, std::memory_order_relaxed);
     g_slot_timing.submit_us.fetch_add(static_cast<unsigned long long>(sub_us > 0 ? sub_us : 0),
                                       std::memory_order_relaxed);
+    g_slot_timing.cb_reset_ns.fetch_add(static_cast<unsigned long long>(std::max<int64_t>(0, ts_beg0 - ts_rst0)),
+                                        std::memory_order_relaxed);
+    g_slot_timing.cb_begin_ns.fetch_add(static_cast<unsigned long long>(std::max<int64_t>(0, ts_rec0 - ts_beg0)),
+                                        std::memory_order_relaxed);
+    g_slot_timing.cb_record_ns.fetch_add(static_cast<unsigned long long>(std::max<int64_t>(0, ts_end0 - ts_rec0)),
+                                         std::memory_order_relaxed);
+    g_slot_timing.cb_end_ns.fetch_add(static_cast<unsigned long long>(std::max<int64_t>(0, ts_end1 - ts_end0)),
+                                      std::memory_order_relaxed);
+    g_slot_timing.fence_reset_ns.fetch_add(static_cast<unsigned long long>(std::max<int64_t>(0, ts_frst1 - ts_frst0)),
+                                           std::memory_order_relaxed);
+    g_slot_timing.vk_submit_ns.fetch_add(static_cast<unsigned long long>(std::max<int64_t>(0, t_sub_ret - ts_qsub0)),
+                                         std::memory_order_relaxed);
     g_slot_timing.batch_k_sum.fetch_add(static_cast<unsigned long long>(n), std::memory_order_relaxed);
     g_slot_timing.batch_cnt.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -1774,8 +1890,55 @@ bool VkBridge::wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_e
         return false;
     }
     const int64_t t_wait0_ns = now_mono_ns();
-    if (vkWaitForFences(impl_->device, 1, &impl_->batch_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+    const int spin_mode = get_vk_fence_spin();
+    unsigned long long spins = 0;
+    VkResult wr = VK_SUCCESS;
+    if (impl_->batch_done_active && impl_->batch_done_ptr != nullptr) {
+        const uint32_t target = impl_->batch_done_expected;
+        const int64_t deadline = t_wait0_ns + 50000000LL; // 50 ms fallback safety
+        while (true) {
+            if (std::atomic_load_explicit(
+                    reinterpret_cast<const std::atomic<uint32_t>*>(const_cast<uint32_t*>(impl_->batch_done_ptr)),
+                    std::memory_order_acquire) == target) {
+                wr = VK_SUCCESS;
+                break;
+            }
+            ++spins;
+            cpu_pause();
+            if ((spins & 0x3FFu) == 0u && now_mono_ns() > deadline) {
+                wr = vkWaitForFences(impl_->device, 1, &impl_->batch_fence, VK_TRUE, UINT64_MAX);
+                impl_->batch_done_active = false;
+                break;
+            }
+        }
+    } else if (spin_mode == 1) {
+        const int64_t deadline = t_wait0_ns + 50000000LL; // 50 ms fallback safety
+        while (true) {
+            VkResult st = vkGetFenceStatus(impl_->device, impl_->batch_fence);
+            if (st == VK_SUCCESS) {
+                wr = VK_SUCCESS;
+                break;
+            }
+            if (st != VK_NOT_READY) {
+                wr = st;
+                break;
+            }
+            ++spins;
+            cpu_pause();
+            if ((spins & 0x3FFu) == 0u && now_mono_ns() > deadline) {
+                wr = vkWaitForFences(impl_->device, 1, &impl_->batch_fence, VK_TRUE, UINT64_MAX);
+                break;
+            }
+        }
+    } else {
+        wr = vkWaitForFences(impl_->device, 1, &impl_->batch_fence, VK_TRUE, UINT64_MAX);
+    }
+    if (spins > 0) {
+        g_slot_timing.spin_iters.fetch_add(spins, std::memory_order_relaxed);
+    }
+    if (wr != VK_SUCCESS) {
         impl_->batch_ts_active = false;
+        impl_->batch_done_active = false;
         err = "Batch wait failed";
         return false;
     }
@@ -1846,6 +2009,9 @@ int get_vk_max_nt() { return g_vk_max_nt.load(std::memory_order_relaxed); }
 void set_vk_ts_enabled(bool enabled) { g_vk_ts_enabled.store(enabled, std::memory_order_relaxed); }
 bool is_vk_ts_enabled() { return g_vk_ts_enabled.load(std::memory_order_relaxed); }
 
+void set_vk_fence_spin(int mode) { g_vk_fence_spin.store(std::clamp(mode, 0, 2), std::memory_order_relaxed); }
+int get_vk_fence_spin() { return g_vk_fence_spin.load(std::memory_order_relaxed); }
+
 void note_vk_job_nt(int nt) {
     if (nt < 1) return;
     const int idx = std::min(nt, 8);
@@ -1875,6 +2041,14 @@ extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long lon
         const double avg_submit_us = (subs > 0) ? (double)g_slot_timing.submit_us.load(std::memory_order_relaxed) / subs : 0.0;
         const double avg_wait_us = (wts > 0) ? (double)g_slot_timing.wait_us.load(std::memory_order_relaxed) / wts : 0.0;
         const double avg_copy_us = (subs > 0) ? (double)g_slot_timing.copy_us.load(std::memory_order_relaxed) / subs : 0.0;
+        const double sub_ns_div = (subs > 0) ? ((double)subs * 1000.0) : 1.0;
+        const double avg_cb_reset_us = (subs > 0) ? (double)g_slot_timing.cb_reset_ns.load(std::memory_order_relaxed) / sub_ns_div : 0.0;
+        const double avg_cb_begin_us = (subs > 0) ? (double)g_slot_timing.cb_begin_ns.load(std::memory_order_relaxed) / sub_ns_div : 0.0;
+        const double avg_cb_record_us = (subs > 0) ? (double)g_slot_timing.cb_record_ns.load(std::memory_order_relaxed) / sub_ns_div : 0.0;
+        const double avg_cb_end_us = (subs > 0) ? (double)g_slot_timing.cb_end_ns.load(std::memory_order_relaxed) / sub_ns_div : 0.0;
+        const double avg_fence_reset_us = (subs > 0) ? (double)g_slot_timing.fence_reset_ns.load(std::memory_order_relaxed) / sub_ns_div : 0.0;
+        const double avg_vk_submit_us = (subs > 0) ? (double)g_slot_timing.vk_submit_ns.load(std::memory_order_relaxed) / sub_ns_div : 0.0;
+        const double avg_spin_iters = (wts > 0) ? (double)g_slot_timing.spin_iters.load(std::memory_order_relaxed) / (double)wts : 0.0;
         const unsigned long long vk_jobs = g_slot_timing.vk_jobs.load(std::memory_order_relaxed);
         const unsigned long long dup_pairs = g_slot_timing.dup_pairs.load(std::memory_order_relaxed);
         const unsigned long long pairs = vk_jobs + dup_pairs;
@@ -1902,6 +2076,7 @@ extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long lon
            << " max_nt=" << get_vk_max_nt()
            << " no_spin=" << get_vk_no_spin()
            << " ts=" << (is_vk_ts_enabled() ? 1 : 0)
+           << " fence_spin=" << get_vk_fence_spin()
            << " vk_dispatches=" << vk_d
            << " cpu_fallbacks=" << cpu_f
            << " offload_pct=" << pct
@@ -1932,6 +2107,13 @@ extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long lon
            << " gpu_total_us=" << gtot_us
            << " eff_gbps=" << eff_gbps
            << " max_wait_ms=" << max_wait_ms
+           << " avg_cb_reset_us=" << avg_cb_reset_us
+           << " avg_cb_begin_us=" << avg_cb_begin_us
+           << " avg_cb_record_us=" << avg_cb_record_us
+           << " avg_cb_end_us=" << avg_cb_end_us
+           << " avg_fence_reset_us=" << avg_fence_reset_us
+           << " avg_vk_submit_us=" << avg_vk_submit_us
+           << " avg_spin_iters=" << avg_spin_iters
            << "\n";
     }
 }
@@ -1960,6 +2142,7 @@ struct ConfigWatcher {
                         else if (k == "no_spin") set_vk_no_spin(val);
                         else if (k == "max_nt") set_vk_max_nt(val);
                         else if (k == "ts") set_vk_ts_enabled(val != 0);
+                        else if (k == "fence_spin") set_vk_fence_spin(val);
                     }
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));

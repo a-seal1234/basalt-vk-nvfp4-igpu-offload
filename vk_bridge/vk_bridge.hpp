@@ -135,6 +135,9 @@ int get_vk_max_nt();
 void set_vk_ts_enabled(bool enabled);
 bool is_vk_ts_enabled();
 
+void set_vk_fence_spin(int mode);
+int get_vk_fence_spin();
+
 void note_vk_job_nt(int nt);
 
 // Unpack ggml block_q8_0 (34 bytes: fp16 d + int8 qs[32]) into aligned SOA (x_q, x_d).
