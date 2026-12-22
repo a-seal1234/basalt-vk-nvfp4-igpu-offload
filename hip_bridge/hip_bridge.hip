@@ -664,11 +664,11 @@ void nvfp4_down_kernel(const ExpertMeta* __restrict__ metas,
     }
 }
 
-// Persistent doorbell kernel (n_wg = 8, 1 WG/CU on gfx1103, blockDim = 128 = 4 Wave32 subgroups/WG).
+// Persistent doorbell kernel (n_wg = 16 default, 4 WG/WGP on gfx1103, blockDim = 128 = 4 Wave32 subgroups/WG).
 // WG0 polls coherent host ctrl->cmd_seq with exit_flag + idle_timeout_spins safety.
 // All inter-WG barriers use fast device-memory DevSync atomics; only the SINGLE last WG
 // flushes to system scope and publishes ctrl->done_seq.
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 4)
 void persistent_doorbell_kernel(DoneCtrl* ctrl,
                                 DevSync* ds,
                                 const ExpertMeta* __restrict__ metas,
@@ -1010,7 +1010,8 @@ struct HipBridge::Impl {
     uint32_t* d_wg_done_cnt = nullptr;
     uint32_t seq = 0;
     bool last_used_doorbell = false;
-    static constexpr uint32_t kDoorbellWGs = 8u;
+    uint32_t db_wgs = 16u;
+    uint32_t db_max_safe_wgs = 16u;
     static constexpr uint64_t kDoorbellIdleSpins = 1500000ULL; // ~8 ms idle timeout safety
 
     // GPU timestamp events (recorded when ts=1)
@@ -1149,6 +1150,19 @@ bool HipBridge::init(std::string& err) {
     if (e != hipSuccess) return hip_fail(e, "hipEventCreate mid", err);
     e = hipEventCreate(&impl_->ev_end);
     if (e != hipSuccess) return hip_fail(e, "hipEventCreate end", err);
+
+    // Compute safe maximum co-resident WGs for persistent_doorbell_kernel (leave headroom for desktop/KFD).
+    int max_blk_per_cu = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, impl_->device) == hipSuccess &&
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blk_per_cu, persistent_doorbell_kernel, 128, 0) == hipSuccess &&
+        max_blk_per_cu > 0) {
+        int total_max = max_blk_per_cu * prop.multiProcessorCount;
+        // Leave headroom of at least 4 WGs so persistent spin barrier can never deadlock.
+        int safe_max = std::max(8, total_max - 4);
+        impl_->db_max_safe_wgs = static_cast<uint32_t>(std::min(safe_max, 24));
+        impl_->db_wgs = std::min(16u, impl_->db_max_safe_wgs);
+    }
 
     // Pre-allocate done_ctrl + modest IO defaults when ready
     std::string cap_err;
@@ -1300,9 +1314,9 @@ bool HipBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::stri
             impl_->done_host->idle_timeout_spins = Impl::kDoorbellIdleSpins;
             (void)hipMemsetAsync(impl_->ds_dev, 0, sizeof(DevSync), impl_->stream);
             alive->store(1u, std::memory_order_release);
-            hipLaunchKernelGGL(persistent_doorbell_kernel, dim3(Impl::kDoorbellWGs), dim3(128u), 0, impl_->stream,
+            hipLaunchKernelGGL(persistent_doorbell_kernel, dim3(impl_->db_wgs), dim3(128u), 0, impl_->stream,
                                impl_->done_dev, impl_->ds_dev, impl_->metas_dev,
-                               impl_->xq_dev, impl_->xd_dev, impl_->mid_dev, impl_->out_dev, Impl::kDoorbellWGs);
+                               impl_->xq_dev, impl_->xd_dev, impl_->mid_dev, impl_->out_dev, impl_->db_wgs);
             g_stats.db_relaunches.fetch_add(1, std::memory_order_relaxed);
         }
         std::atomic_store_explicit(reinterpret_cast<std::atomic<uint32_t>*>(&impl_->done_host->n_embd), n_embd, std::memory_order_relaxed);
@@ -1397,9 +1411,9 @@ bool HipBridge::wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_
                     std::atomic_store_explicit(reinterpret_cast<std::atomic<uint32_t>*>(&impl_->done_host->done_seq), target_seq - 1u, std::memory_order_relaxed);
                     (void)hipMemsetAsync(impl_->ds_dev, 0, sizeof(DevSync), impl_->stream);
                     alive->store(1u, std::memory_order_release);
-                    hipLaunchKernelGGL(persistent_doorbell_kernel, dim3(Impl::kDoorbellWGs), dim3(128u), 0, impl_->stream,
+                    hipLaunchKernelGGL(persistent_doorbell_kernel, dim3(impl_->db_wgs), dim3(128u), 0, impl_->stream,
                                        impl_->done_dev, impl_->ds_dev, impl_->metas_dev,
-                                       impl_->xq_dev, impl_->xd_dev, impl_->mid_dev, impl_->out_dev, Impl::kDoorbellWGs);
+                                       impl_->xq_dev, impl_->xd_dev, impl_->mid_dev, impl_->out_dev, impl_->db_wgs);
                     g_stats.db_relaunches.fetch_add(1, std::memory_order_relaxed);
                 }
             }
