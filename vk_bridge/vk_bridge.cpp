@@ -777,11 +777,71 @@ VkBridge& global_vk_bridge() {
     return inst;
 }
 
+static size_t compute_dynamic_gtt_budget(size_t& out_gtt_free, size_t& out_ram_avail, size_t& out_ram_reserve) {
+    out_gtt_free = 0;
+    out_ram_avail = 0;
+    out_ram_reserve = 4ull << 30;
+    if (const char* env_res = std::getenv("BASALT_RAM_RESERVE_MIB")) {
+        char* endp = nullptr;
+        unsigned long long mib = std::strtoull(env_res, &endp, 10);
+        if (endp != env_res && mib > 0) out_ram_reserve = static_cast<size_t>(mib) << 20;
+    }
+
+    bool have_gtt = false;
+    for (int i = 0; i < 8; ++i) {
+        std::string base = "/sys/class/drm/card" + std::to_string(i) + "/device/";
+        std::ifstream ft(base + "mem_info_gtt_total");
+        std::ifstream fu(base + "mem_info_gtt_used");
+        if (!ft || !fu) continue;
+        unsigned long long total = 0, used = 0;
+        if ((ft >> total) && (fu >> used) && total > 0) {
+            size_t free_b = (total > used) ? static_cast<size_t>(total - used) : 0;
+            if (!have_gtt || free_b > out_gtt_free) {
+                out_gtt_free = free_b;
+                have_gtt = true;
+            }
+        }
+    }
+
+    bool have_ram = false;
+    if (std::ifstream fm("/proc/meminfo"); fm) {
+        std::string key;
+        unsigned long long val_kb = 0;
+        std::string unit;
+        while (fm >> key >> val_kb >> unit) {
+            if (key == "MemAvailable:") {
+                out_ram_avail = static_cast<size_t>(val_kb) * 1024ull;
+                have_ram = true;
+                break;
+            }
+        }
+    }
+
+    if (!have_gtt || !have_ram) {
+        return 13ull << 30;  // safe fallback only if sysfs/procfs unreadable
+    }
+    const size_t gtt_margin = 1ull << 30;
+    const size_t gtt_cap = (out_gtt_free > gtt_margin) ? (out_gtt_free - gtt_margin) : 0;
+    const size_t ram_cap = (out_ram_avail > out_ram_reserve) ? (out_ram_avail - out_ram_reserve) : 0;
+    return std::min(gtt_cap, ram_cap);
+}
+
 // The expert complement's arena lives in one native GTT allocation: the mapped pointer is handed straight
 // to the loader (no userptr import) and vk_bridge binds the per-chunk buffers over the same VkDeviceMemory.
 extern "C" void* basalt_alloc_vk_gtt_arena(size_t bytes) {
-    if (!is_vk_offload_enabled() || bytes == 0 || bytes > (13ull << 30)) return nullptr;
+    if (!is_vk_offload_enabled() || bytes == 0) return nullptr;
     if (std::getenv("BASALT_VK_NO_GTT") != nullptr) return nullptr;   // A/B: the userptr import path
+    size_t gtt_free = 0, ram_avail = 0, ram_reserve = 0;
+    const size_t budget = compute_dynamic_gtt_budget(gtt_free, ram_avail, ram_reserve);
+    if (std::ofstream diag("/tmp/basalt_vk_diag.log", std::ios::app); diag) {
+        diag << "gtt_guard req=" << bytes
+             << " gtt_free=" << gtt_free
+             << " ram_avail=" << ram_avail
+             << " ram_reserve=" << ram_reserve
+             << " budget=" << budget
+             << " allow=" << (bytes <= budget ? 1 : 0) << "\n";
+    }
+    if (bytes > budget) return nullptr;
     VkBridge& b = global_vk_bridge();
     if (!b.is_ready()) {
         std::string aerr;
