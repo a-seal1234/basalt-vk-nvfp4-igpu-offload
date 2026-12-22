@@ -14,6 +14,7 @@ layout(push_constant) uniform Params {
     uint down_off_u32;  // word offset from expert base to down matrix
     uint tail_off_u32;  // word offset from expert base to FP32 {s_gate, s_up, s_down, 0}
     uint n_ff;          // stride in mid_f
+    uint nt;            // tokens sharing this expert (1..8)
 } pc;
 
 layout(std430, binding = 0) readonly buffer WeightBuf {
@@ -58,6 +59,42 @@ float dot_qs_word(uint qs_word, uint x_base, bool high) {
     return s;
 }
 
+void decode_qs_word_f(uint qs_word, bool high, out vec4 w) {
+    uint shift = high ? 4u : 0u;
+    w = vec4(
+        decode_e2m1_f((qs_word >> (0u + shift)) & 0xFu),
+        decode_e2m1_f((qs_word >> (8u + shift)) & 0xFu),
+        decode_e2m1_f((qs_word >> (16u + shift)) & 0xFu),
+        decode_e2m1_f((qs_word >> (24u + shift)) & 0xFu)
+    );
+}
+
+float dot_decoded_word(vec4 w, uint x_base) {
+    float s = 0.0;
+    s += w.x * mid_f[x_base + 0u];
+    s += w.y * mid_f[x_base + 1u];
+    s += w.z * mid_f[x_base + 2u];
+    s += w.w * mid_f[x_base + 3u];
+    return s;
+}
+
+void eval_subblock_nt(uint q0, uint q1, float scale, uint mid_base, uint ib_off,
+                      uint n_ff, uint nt, inout float blk[8], bool overwrite) {
+    vec4 l0, l1, h0, h1;
+    decode_qs_word_f(q0, false, l0);
+    decode_qs_word_f(q1, false, l1);
+    decode_qs_word_f(q0, true, h0);
+    decode_qs_word_f(q1, true, h1);
+    for (uint t = 0u; t < 8u; ++t) {
+        if (t >= nt) break;
+        uint xb = mid_base + t * n_ff + ib_off;
+        float v = dot_decoded_word(l0, xb + 0u) + dot_decoded_word(l1, xb + 4u)
+                + dot_decoded_word(h0, xb + 8u) + dot_decoded_word(h1, xb + 12u);
+        if (overwrite) blk[t] = v * scale;
+        else blk[t] = blk[t] + (v * scale);
+    }
+}
+
 void main() {
     uint slot = gl_WorkGroupID.y;
     if (slot >= pc.num_active) return;
@@ -67,13 +104,93 @@ void main() {
 
     uint lane = gl_SubgroupInvocationID;
     uint sg_size = gl_SubgroupSize;
+    uint nt = (pc.nt == 0u) ? 1u : min(pc.nt, 8u);
 
     uint exp_base = expert_byte_off[slot] >> 2;
     uint row_stride = pc.num_blocks_ff * 9u;
     uint d_base = exp_base + pc.down_off_u32 + row * row_stride;
-    uint mid_base = slot * pc.n_ff;
+    uint mid_base = (slot * nt) * pc.n_ff;
 
-    float acc = 0.0;
+    if (nt == 1u) {
+        float acc = 0.0;
+        uint ib = lane;
+        for (; ib + sg_size < pc.num_blocks_ff; ib += sg_size * 2u) {
+            uint b0 = d_base + ib * 9u;
+            uint b1 = d_base + (ib + sg_size) * 9u;
+            uint dw0 = w_u32[b0];
+            uint a0 = w_u32[b0 + 1u]; uint a1 = w_u32[b0 + 2u];
+            uint a2 = w_u32[b0 + 3u]; uint a3 = w_u32[b0 + 4u];
+            uint a4 = w_u32[b0 + 5u]; uint a5 = w_u32[b0 + 6u];
+            uint a6 = w_u32[b0 + 7u]; uint a7 = w_u32[b0 + 8u];
+            uint dw1 = w_u32[b1];
+            uint c0 = w_u32[b1 + 1u]; uint c1 = w_u32[b1 + 2u];
+            uint c2 = w_u32[b1 + 3u]; uint c3 = w_u32[b1 + 4u];
+            uint c4 = w_u32[b1 + 5u]; uint c5 = w_u32[b1 + 6u];
+            uint c6 = w_u32[b1 + 7u]; uint c7 = w_u32[b1 + 8u];
+
+            float s0 = decode_ue4m3_basalt_f(dw0 & 0xFFu);
+            float s1 = decode_ue4m3_basalt_f((dw0 >> 8) & 0xFFu);
+            float s2 = decode_ue4m3_basalt_f((dw0 >> 16) & 0xFFu);
+            float s3 = decode_ue4m3_basalt_f((dw0 >> 24) & 0xFFu);
+            uint xb0 = mid_base + ib * 64u;
+            float v0 = dot_qs_word(a0, xb0 + 0u, false) + dot_qs_word(a1, xb0 + 4u, false)
+                     + dot_qs_word(a0, xb0 + 8u, true)  + dot_qs_word(a1, xb0 + 12u, true);
+            float v1 = dot_qs_word(a2, xb0 + 16u, false) + dot_qs_word(a3, xb0 + 20u, false)
+                     + dot_qs_word(a2, xb0 + 24u, true)  + dot_qs_word(a3, xb0 + 28u, true);
+            float v2 = dot_qs_word(a4, xb0 + 32u, false) + dot_qs_word(a5, xb0 + 36u, false)
+                     + dot_qs_word(a4, xb0 + 40u, true)  + dot_qs_word(a5, xb0 + 44u, true);
+            float v3 = dot_qs_word(a6, xb0 + 48u, false) + dot_qs_word(a7, xb0 + 52u, false)
+                     + dot_qs_word(a6, xb0 + 56u, true)  + dot_qs_word(a7, xb0 + 60u, true);
+            acc += v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
+
+            float t0 = decode_ue4m3_basalt_f(dw1 & 0xFFu);
+            float t1 = decode_ue4m3_basalt_f((dw1 >> 8) & 0xFFu);
+            float t2 = decode_ue4m3_basalt_f((dw1 >> 16) & 0xFFu);
+            float t3 = decode_ue4m3_basalt_f((dw1 >> 24) & 0xFFu);
+            uint xb1 = mid_base + (ib + sg_size) * 64u;
+            float w0 = dot_qs_word(c0, xb1 + 0u, false) + dot_qs_word(c1, xb1 + 4u, false)
+                     + dot_qs_word(c0, xb1 + 8u, true)  + dot_qs_word(c1, xb1 + 12u, true);
+            float w1 = dot_qs_word(c2, xb1 + 16u, false) + dot_qs_word(c3, xb1 + 20u, false)
+                     + dot_qs_word(c2, xb1 + 24u, true)  + dot_qs_word(c3, xb1 + 28u, true);
+            float w2 = dot_qs_word(c4, xb1 + 32u, false) + dot_qs_word(c5, xb1 + 36u, false)
+                     + dot_qs_word(c4, xb1 + 40u, true)  + dot_qs_word(c5, xb1 + 44u, true);
+            float w3 = dot_qs_word(c6, xb1 + 48u, false) + dot_qs_word(c7, xb1 + 52u, false)
+                     + dot_qs_word(c6, xb1 + 56u, true)  + dot_qs_word(c7, xb1 + 60u, true);
+            acc += w0 * t0 + w1 * t1 + w2 * t2 + w3 * t3;
+        }
+        for (; ib < pc.num_blocks_ff; ib += sg_size) {
+            uint b_word = d_base + ib * 9u;
+            uint dw = w_u32[b_word];
+            uint q0 = w_u32[b_word + 1u]; uint q1 = w_u32[b_word + 2u];
+            uint q2 = w_u32[b_word + 3u]; uint q3 = w_u32[b_word + 4u];
+            uint q4 = w_u32[b_word + 5u]; uint q5 = w_u32[b_word + 6u];
+            uint q6 = w_u32[b_word + 7u]; uint q7 = w_u32[b_word + 8u];
+            float s0 = decode_ue4m3_basalt_f(dw & 0xFFu);
+            float s1 = decode_ue4m3_basalt_f((dw >> 8) & 0xFFu);
+            float s2 = decode_ue4m3_basalt_f((dw >> 16) & 0xFFu);
+            float s3 = decode_ue4m3_basalt_f((dw >> 24) & 0xFFu);
+            uint xb = mid_base + ib * 64u;
+            float v0 = dot_qs_word(q0, xb + 0u, false) + dot_qs_word(q1, xb + 4u, false)
+                     + dot_qs_word(q0, xb + 8u, true)  + dot_qs_word(q1, xb + 12u, true);
+            float v1 = dot_qs_word(q2, xb + 16u, false) + dot_qs_word(q3, xb + 20u, false)
+                     + dot_qs_word(q2, xb + 24u, true)  + dot_qs_word(q3, xb + 28u, true);
+            float v2 = dot_qs_word(q4, xb + 32u, false) + dot_qs_word(q5, xb + 36u, false)
+                     + dot_qs_word(q4, xb + 40u, true)  + dot_qs_word(q5, xb + 44u, true);
+            float v3 = dot_qs_word(q6, xb + 48u, false) + dot_qs_word(q7, xb + 52u, false)
+                     + dot_qs_word(q6, xb + 56u, true)  + dot_qs_word(q7, xb + 60u, true);
+            acc += v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
+        }
+        float sum = subgroupAdd(acc);
+        if (lane == 0u) {
+            float s_down = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 2u]);
+            out_y[slot * pc.n_embd + row] = sum * s_down;
+        }
+        return;
+    }
+
+    float acc[8];
+    for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+
     uint ib = lane;
     for (; ib + sg_size < pc.num_blocks_ff; ib += sg_size * 2u) {
         uint b0 = d_base + ib * 9u;
@@ -93,65 +210,57 @@ void main() {
         float s1 = decode_ue4m3_basalt_f((dw0 >> 8) & 0xFFu);
         float s2 = decode_ue4m3_basalt_f((dw0 >> 16) & 0xFFu);
         float s3 = decode_ue4m3_basalt_f((dw0 >> 24) & 0xFFu);
-        uint xb0 = mid_base + ib * 64u;
-        float v0 = dot_qs_word(a0, xb0 + 0u, false) + dot_qs_word(a1, xb0 + 4u, false)
-                 + dot_qs_word(a0, xb0 + 8u, true)  + dot_qs_word(a1, xb0 + 12u, true);
-        float v1 = dot_qs_word(a2, xb0 + 16u, false) + dot_qs_word(a3, xb0 + 20u, false)
-                 + dot_qs_word(a2, xb0 + 24u, true)  + dot_qs_word(a3, xb0 + 28u, true);
-        float v2 = dot_qs_word(a4, xb0 + 32u, false) + dot_qs_word(a5, xb0 + 36u, false)
-                 + dot_qs_word(a4, xb0 + 40u, true)  + dot_qs_word(a5, xb0 + 44u, true);
-        float v3 = dot_qs_word(a6, xb0 + 48u, false) + dot_qs_word(a7, xb0 + 52u, false)
-                 + dot_qs_word(a6, xb0 + 56u, true)  + dot_qs_word(a7, xb0 + 60u, true);
-        acc += v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
-
         float t0 = decode_ue4m3_basalt_f(dw1 & 0xFFu);
         float t1 = decode_ue4m3_basalt_f((dw1 >> 8) & 0xFFu);
         float t2 = decode_ue4m3_basalt_f((dw1 >> 16) & 0xFFu);
         float t3 = decode_ue4m3_basalt_f((dw1 >> 24) & 0xFFu);
-        uint xb1 = mid_base + (ib + sg_size) * 64u;
-        float w0 = dot_qs_word(c0, xb1 + 0u, false) + dot_qs_word(c1, xb1 + 4u, false)
-                 + dot_qs_word(c0, xb1 + 8u, true)  + dot_qs_word(c1, xb1 + 12u, true);
-        float w1 = dot_qs_word(c2, xb1 + 16u, false) + dot_qs_word(c3, xb1 + 20u, false)
-                 + dot_qs_word(c2, xb1 + 24u, true)  + dot_qs_word(c3, xb1 + 28u, true);
-        float w2 = dot_qs_word(c4, xb1 + 32u, false) + dot_qs_word(c5, xb1 + 36u, false)
-                 + dot_qs_word(c4, xb1 + 40u, true)  + dot_qs_word(c5, xb1 + 44u, true);
-        float w3 = dot_qs_word(c6, xb1 + 48u, false) + dot_qs_word(c7, xb1 + 52u, false)
-                 + dot_qs_word(c6, xb1 + 56u, true)  + dot_qs_word(c7, xb1 + 60u, true);
-        acc += w0 * t0 + w1 * t1 + w2 * t2 + w3 * t3;
+
+        uint ib0_off = ib * 64u;
+        uint ib1_off = (ib + sg_size) * 64u;
+        float blk[8];
+        eval_subblock_nt(a0, a1, s0, mid_base, ib0_off + 0u,  pc.n_ff, nt, blk, true);
+        eval_subblock_nt(a2, a3, s1, mid_base, ib0_off + 16u, pc.n_ff, nt, blk, false);
+        eval_subblock_nt(a4, a5, s2, mid_base, ib0_off + 32u, pc.n_ff, nt, blk, false);
+        eval_subblock_nt(a6, a7, s3, mid_base, ib0_off + 48u, pc.n_ff, nt, blk, false);
+        for (uint t = 0u; t < 8u; ++t) { if (t >= nt) break; acc[t] += blk[t]; }
+
+        eval_subblock_nt(c0, c1, t0, mid_base, ib1_off + 0u,  pc.n_ff, nt, blk, true);
+        eval_subblock_nt(c2, c3, t1, mid_base, ib1_off + 16u, pc.n_ff, nt, blk, false);
+        eval_subblock_nt(c4, c5, t2, mid_base, ib1_off + 32u, pc.n_ff, nt, blk, false);
+        eval_subblock_nt(c6, c7, t3, mid_base, ib1_off + 48u, pc.n_ff, nt, blk, false);
+        for (uint t = 0u; t < 8u; ++t) { if (t >= nt) break; acc[t] += blk[t]; }
     }
     for (; ib < pc.num_blocks_ff; ib += sg_size) {
         uint b_word = d_base + ib * 9u;
         uint dw = w_u32[b_word];
-        uint q0 = w_u32[b_word + 1u];
-        uint q1 = w_u32[b_word + 2u];
-        uint q2 = w_u32[b_word + 3u];
-        uint q3 = w_u32[b_word + 4u];
-        uint q4 = w_u32[b_word + 5u];
-        uint q5 = w_u32[b_word + 6u];
-        uint q6 = w_u32[b_word + 7u];
-        uint q7 = w_u32[b_word + 8u];
+        uint q0 = w_u32[b_word + 1u]; uint q1 = w_u32[b_word + 2u];
+        uint q2 = w_u32[b_word + 3u]; uint q3 = w_u32[b_word + 4u];
+        uint q4 = w_u32[b_word + 5u]; uint q5 = w_u32[b_word + 6u];
+        uint q6 = w_u32[b_word + 7u]; uint q7 = w_u32[b_word + 8u];
 
         float s0 = decode_ue4m3_basalt_f(dw & 0xFFu);
         float s1 = decode_ue4m3_basalt_f((dw >> 8) & 0xFFu);
         float s2 = decode_ue4m3_basalt_f((dw >> 16) & 0xFFu);
         float s3 = decode_ue4m3_basalt_f((dw >> 24) & 0xFFu);
 
-        uint xb = mid_base + ib * 64u;
-        float v0 = dot_qs_word(q0, xb + 0u, false) + dot_qs_word(q1, xb + 4u, false)
-                 + dot_qs_word(q0, xb + 8u, true)  + dot_qs_word(q1, xb + 12u, true);
-        float v1 = dot_qs_word(q2, xb + 16u, false) + dot_qs_word(q3, xb + 20u, false)
-                 + dot_qs_word(q2, xb + 24u, true)  + dot_qs_word(q3, xb + 28u, true);
-        float v2 = dot_qs_word(q4, xb + 32u, false) + dot_qs_word(q5, xb + 36u, false)
-                 + dot_qs_word(q4, xb + 40u, true)  + dot_qs_word(q5, xb + 44u, true);
-        float v3 = dot_qs_word(q6, xb + 48u, false) + dot_qs_word(q7, xb + 52u, false)
-                 + dot_qs_word(q6, xb + 56u, true)  + dot_qs_word(q7, xb + 60u, true);
-
-        acc += v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
+        uint ib_off = ib * 64u;
+        float blk[8];
+        eval_subblock_nt(q0, q1, s0, mid_base, ib_off + 0u,  pc.n_ff, nt, blk, true);
+        eval_subblock_nt(q2, q3, s1, mid_base, ib_off + 16u, pc.n_ff, nt, blk, false);
+        eval_subblock_nt(q4, q5, s2, mid_base, ib_off + 32u, pc.n_ff, nt, blk, false);
+        eval_subblock_nt(q6, q7, s3, mid_base, ib_off + 48u, pc.n_ff, nt, blk, false);
+        for (uint t = 0u; t < 8u; ++t) { if (t >= nt) break; acc[t] += blk[t]; }
     }
 
-    float sum = subgroupAdd(acc);
+    float s_down = 0.0;
     if (lane == 0u) {
-        float s_down = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 2u]);
-        out_y[slot * pc.n_embd + row] = sum * s_down;
+        s_down = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 2u]);
+    }
+    for (uint t = 0u; t < 8u; ++t) {
+        if (t >= nt) break;
+        float sum = subgroupAdd(acc[t]);
+        if (lane == 0u) {
+            out_y[(slot * nt + t) * pc.n_embd + row] = sum * s_down;
+        }
     }
 }

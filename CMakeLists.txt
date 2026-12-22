@@ -41,21 +41,39 @@ if(BASALT_VULKAN_OFFLOAD)
   find_program(BASALT_GLSLC glslc)
   find_program(BASALT_GLSLANG glslangValidator)
   set(_vk_spv "${CMAKE_BINARY_DIR}/shaders/nvfp4_ggml_matvec.spv")
+  set(_vk_spv_gu "${CMAKE_BINARY_DIR}/shaders/nvfp4_gate_up_swiglu.spv")
+  set(_vk_spv_dn "${CMAKE_BINARY_DIR}/shaders/nvfp4_down.spv")
   file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
   if(BASALT_GLSLC)
     add_custom_command(OUTPUT "${_vk_spv}"
       COMMAND "${BASALT_GLSLC}" --target-env=vulkan1.3 --target-spv=spv1.6 -O -o "${_vk_spv}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
       DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
       COMMENT "Compiling nvfp4_ggml_matvec.comp with glslc")
+    add_custom_command(OUTPUT "${_vk_spv_gu}"
+      COMMAND "${BASALT_GLSLC}" --target-env=vulkan1.3 --target-spv=spv1.6 -O -o "${_vk_spv_gu}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_gate_up_swiglu.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_gate_up_swiglu.comp"
+      COMMENT "Compiling nvfp4_gate_up_swiglu.comp with glslc")
+    add_custom_command(OUTPUT "${_vk_spv_dn}"
+      COMMAND "${BASALT_GLSLC}" --target-env=vulkan1.3 --target-spv=spv1.6 -O -o "${_vk_spv_dn}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_down.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_down.comp"
+      COMMENT "Compiling nvfp4_down.comp with glslc")
   elseif(BASALT_GLSLANG)
     add_custom_command(OUTPUT "${_vk_spv}"
       COMMAND "${BASALT_GLSLANG}" -V --target-env vulkan1.3 --target-env spirv1.6 -o "${_vk_spv}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
       DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
       COMMENT "Compiling nvfp4_ggml_matvec.comp with glslangValidator")
+    add_custom_command(OUTPUT "${_vk_spv_gu}"
+      COMMAND "${BASALT_GLSLANG}" -V --target-env vulkan1.3 --target-env spirv1.6 -o "${_vk_spv_gu}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_gate_up_swiglu.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_gate_up_swiglu.comp"
+      COMMENT "Compiling nvfp4_gate_up_swiglu.comp with glslangValidator")
+    add_custom_command(OUTPUT "${_vk_spv_dn}"
+      COMMAND "${BASALT_GLSLANG}" -V --target-env vulkan1.3 --target-env spirv1.6 -o "${_vk_spv_dn}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_down.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_down.comp"
+      COMMENT "Compiling nvfp4_down.comp with glslangValidator")
   else()
     message(FATAL_ERROR "BASALT_VULKAN_OFFLOAD requires glslc or glslangValidator")
   endif()
-  add_custom_target(basalt_vk_shaders DEPENDS "${_vk_spv}")
+  add_custom_target(basalt_vk_shaders DEPENDS "${_vk_spv}" "${_vk_spv_gu}" "${_vk_spv_dn}")
   add_library(basalt_vk_bridge STATIC vk_bridge/vk_bridge.cpp)
   add_dependencies(basalt_vk_bridge basalt_vk_shaders)
   target_include_directories(basalt_vk_bridge PUBLIC "${CMAKE_SOURCE_DIR}" ${Vulkan_INCLUDE_DIRS})

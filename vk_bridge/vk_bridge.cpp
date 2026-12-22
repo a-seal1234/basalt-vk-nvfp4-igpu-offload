@@ -984,8 +984,8 @@ bool VkBridge::init_2pass(const std::string& gate_up_spv, const std::string& dow
     if (!ready_) { err = "VkBridge::init must be called before init_2pass"; return false; }
     if (impl_->ready_2pass) return true;
 
-    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
-    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
+    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, nt; };
+    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff, nt; };
 
     VkDescriptorSetLayoutBinding b1[5]{}, b2[4]{};
     for (uint32_t i = 0; i < 5; ++i) b1[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -1123,10 +1123,10 @@ bool VkBridge::init_2pass(const std::string& gate_up_spv, const std::string& dow
     for (int k = 0; k < VkBridge::kRingSlots; ++k) {
         auto& s = impl_->ring[k];
         if (!impl_->alloc_io_buf(64 * sizeof(uint32_t), s.buf_off, err) ||
-            !impl_->alloc_io_buf(16384 * sizeof(int8_t), s.buf_xq, err) ||
-            !impl_->alloc_io_buf(1024 * sizeof(float), s.buf_xd, err) ||
-            !impl_->alloc_io_buf(16384 * sizeof(float), s.buf_mid, err) ||
-            !impl_->alloc_io_buf(16384 * sizeof(float), s.buf_out, err)) {
+            !impl_->alloc_io_buf(static_cast<size_t>(kMaxBatchNt) * 16384u * sizeof(int8_t), s.buf_xq, err) ||
+            !impl_->alloc_io_buf(static_cast<size_t>(kMaxBatchNt) * 1024u * sizeof(float), s.buf_xd, err) ||
+            !impl_->alloc_io_buf(static_cast<size_t>(kMaxBatchNt) * 8192u * sizeof(float), s.buf_mid, err) ||
+            !impl_->alloc_io_buf(static_cast<size_t>(kMaxBatchNt) * 8192u * sizeof(float), s.buf_out, err)) {
             return false;
         }
         VkCommandBufferAllocateInfo rcba{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
@@ -1261,10 +1261,10 @@ bool VkBridge::dispatch_expert_2pass(const void* expert_blob,
                        static_cast<int8_t*>(impl_->buf_xq.ptr),
                        static_cast<float*>(impl_->buf_xd.ptr));
 
-    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
-    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
-    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 0u};
-    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff};
+    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, nt; };
+    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff, nt; };
+    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 1u};
+    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff, 1u};
 
     vkResetCommandBuffer(impl_->cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
@@ -1367,10 +1367,10 @@ bool VkBridge::submit_expert_2pass_async(const void* expert_blob,
                        static_cast<int8_t*>(impl_->buf_xq.ptr),
                        static_cast<float*>(impl_->buf_xd.ptr));
 
-    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
-    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
-    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 0u};
-    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff};
+    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, nt; };
+    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff, nt; };
+    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 1u};
+    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff, 1u};
 
     vkResetCommandBuffer(impl_->cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
@@ -1515,10 +1515,10 @@ bool VkBridge::submit_expert_2pass_slot(int slot,
                        static_cast<float*>(s.buf_xd.ptr));
     const auto t_copy1 = std::chrono::steady_clock::now();
 
-    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
-    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
-    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 0u};
-    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff};
+    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, nt; };
+    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff, nt; };
+    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 1u};
+    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff, 1u};
 
     vkResetCommandBuffer(s.cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
@@ -1592,18 +1592,31 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
         if (jobs[k].slot < 0 || jobs[k].slot >= kRingSlots) { err = "Invalid batch slot"; return false; }
         for (int k2 = 0; k2 < k; ++k2)
             if (jobs[k2].slot == jobs[k].slot) { err = "Duplicate batch slot"; return false; }
+        if (jobs[k].nt < 1 || jobs[k].nt > kMaxBatchNt) { err = "Invalid batch nt"; return false; }
         if (jobs[k].expert_bytes > impl_->buf_w_2p.size || jobs[k].n_embd % 64u != 0u ||
-            jobs[k].n_ff % 64u != 0u || jobs[k].expert_blob == nullptr || jobs[k].q8_0_act == nullptr) {
+            jobs[k].n_ff % 64u != 0u || jobs[k].expert_blob == nullptr ||
+            jobs[k].n_embd > 8192u || jobs[k].n_ff > 8192u) {
             err = "Invalid expert geometry for batch submit";
             return false;
         }
+        for (int t = 0; t < jobs[k].nt; ++t) {
+            if (jobs[k].q8_0_act[t] == nullptr || jobs[k].out[t] == nullptr) {
+                err = "Null activation/output in batch submit";
+                return false;
+            }
+        }
     }
 
-    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
-    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
+    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, nt; };
+    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff, nt; };
 
     const auto t0 = std::chrono::steady_clock::now();
     unsigned long long copy_acc = 0;
+    const void* seen_act[kRingSlots * kMaxBatchNt];
+    uint32_t seen_embd[kRingSlots * kMaxBatchNt];
+    int seen_slot[kRingSlots * kMaxBatchNt];
+    int seen_tok[kRingSlots * kMaxBatchNt];
+    int n_seen = 0;
     for (int k = 0; k < n; ++k) {
         const BatchJob& b = jobs[k];
         auto& s = impl_->ring[b.slot];
@@ -1644,22 +1657,36 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
         }
         const auto tc0 = std::chrono::steady_clock::now();
         static_cast<uint32_t*>(s.buf_off.ptr)[0] = off_in_buf;
-        int prev_slot = -1;
-        for (int k2 = 0; k2 < k; ++k2) {
-            if (jobs[k2].q8_0_act == b.q8_0_act && jobs[k2].n_embd == b.n_embd) {
-                prev_slot = jobs[k2].slot;
-                break;
-            }
-        }
         const size_t n_q8 = (b.n_embd / 64u) * 2u;
-        if (prev_slot >= 0) {
-            auto& ps = impl_->ring[prev_slot];
-            std::memcpy(s.buf_xq.ptr, ps.buf_xq.ptr, n_q8 * 32u);
-            std::memcpy(s.buf_xd.ptr, ps.buf_xd.ptr, n_q8 * sizeof(float));
-        } else {
-            unpack_q8_0_to_soa(b.q8_0_act, n_q8,
-                               static_cast<int8_t*>(s.buf_xq.ptr),
-                               static_cast<float*>(s.buf_xd.ptr));
+        const size_t xq_bytes = n_q8 * 32u;
+        const size_t xd_floats = n_q8;
+        int8_t* dst_xq_base = static_cast<int8_t*>(s.buf_xq.ptr);
+        float* dst_xd_base = static_cast<float*>(s.buf_xd.ptr);
+        for (int t = 0; t < b.nt; ++t) {
+            int8_t* dst_xq = dst_xq_base + static_cast<size_t>(t) * xq_bytes;
+            float* dst_xd = dst_xd_base + static_cast<size_t>(t) * xd_floats;
+            int prev_idx = -1;
+            for (int si = 0; si < n_seen; ++si) {
+                if (seen_act[si] == b.q8_0_act[t] && seen_embd[si] == b.n_embd) {
+                    prev_idx = si;
+                    break;
+                }
+            }
+            if (prev_idx >= 0) {
+                auto& ps = impl_->ring[seen_slot[prev_idx]];
+                const size_t pt = static_cast<size_t>(seen_tok[prev_idx]);
+                std::memcpy(dst_xq, static_cast<const int8_t*>(ps.buf_xq.ptr) + pt * xq_bytes, xq_bytes);
+                std::memcpy(dst_xd, static_cast<const float*>(ps.buf_xd.ptr) + pt * xd_floats, xd_floats * sizeof(float));
+            } else {
+                unpack_q8_0_to_soa(b.q8_0_act[t], n_q8, dst_xq, dst_xd);
+                if (n_seen < kRingSlots * kMaxBatchNt) {
+                    seen_act[n_seen] = b.q8_0_act[t];
+                    seen_embd[n_seen] = b.n_embd;
+                    seen_slot[n_seen] = b.slot;
+                    seen_tok[n_seen] = t;
+                    ++n_seen;
+                }
+            }
         }
         const auto tc1 = std::chrono::steady_clock::now();
         copy_acc += static_cast<unsigned long long>(
@@ -1681,7 +1708,7 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     for (int k = 0; k < n; ++k) {
         const BatchJob& b = jobs[k];
         auto& s = impl_->ring[b.slot];
-        PC1 pc1{b.n_ff, b.n_embd / 64u, 1u, b.up_off_bytes / 4u, b.tail_off_bytes / 4u, 0u};
+        PC1 pc1{b.n_ff, b.n_embd / 64u, 1u, b.up_off_bytes / 4u, b.tail_off_bytes / 4u, static_cast<uint32_t>(b.nt)};
         vkCmdBindDescriptorSets(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_gu, 0, 1, &s.ds_gu, 0, nullptr);
         vkCmdPushConstants(impl_->batch_cmd, impl_->pl_gu, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
         vkCmdDispatch(impl_->batch_cmd, (b.n_ff + 3u) / 4u, 1u, 1u);
@@ -1696,7 +1723,7 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     for (int k = 0; k < n; ++k) {
         const BatchJob& b = jobs[k];
         auto& s = impl_->ring[b.slot];
-        PC2 pc2{b.n_embd, b.n_ff / 64u, 1u, b.down_off_bytes / 4u, b.tail_off_bytes / 4u, b.n_ff};
+        PC2 pc2{b.n_embd, b.n_ff / 64u, 1u, b.down_off_bytes / 4u, b.tail_off_bytes / 4u, b.n_ff, static_cast<uint32_t>(b.nt)};
         vkCmdBindDescriptorSets(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &s.ds_dn, 0, nullptr);
         vkCmdPushConstants(impl_->batch_cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
         vkCmdDispatch(impl_->batch_cmd, (b.n_embd + 3u) / 4u, 1u, 1u);
@@ -1736,9 +1763,9 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     return true;
 }
 
-bool VkBridge::wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_embd, float* const* outs,
+bool VkBridge::wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_embd,
                                        std::string& err) {
-    if (!impl_ || !impl_->ready_2pass || n <= 0 || n > kRingSlots || jobs == nullptr || outs == nullptr) {
+    if (!impl_ || !impl_->ready_2pass || n <= 0 || n > kRingSlots || jobs == nullptr) {
         err = "Invalid batch wait";
         return false;
     }
@@ -1779,10 +1806,15 @@ bool VkBridge::wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_e
         }
     }
     unsigned long long copy_acc = 0;
+    const size_t row_bytes = static_cast<size_t>(n_embd) * sizeof(float);
     for (int k = 0; k < n; ++k) {
-        if (outs[k] == nullptr) { err = "Batch wait: null output row"; return false; }
+        const BatchJob& b = jobs[k];
         const auto tc0 = std::chrono::steady_clock::now();
-        std::memcpy(outs[k], impl_->ring[jobs[k].slot].buf_out.ptr, static_cast<size_t>(n_embd) * sizeof(float));
+        const uint8_t* src_base = static_cast<const uint8_t*>(impl_->ring[b.slot].buf_out.ptr);
+        for (int t = 0; t < b.nt; ++t) {
+            if (b.out[t] == nullptr) { err = "Batch wait: null output row"; return false; }
+            std::memcpy(b.out[t], src_base + static_cast<size_t>(t) * row_bytes, row_bytes);
+        }
         const auto tc1 = std::chrono::steady_clock::now();
         copy_acc += static_cast<unsigned long long>(
             std::chrono::duration_cast<std::chrono::microseconds>(tc1 - tc0).count());

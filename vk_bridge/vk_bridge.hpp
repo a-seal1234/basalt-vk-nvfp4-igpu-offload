@@ -86,19 +86,21 @@ public:
                                   std::string& err);
     bool wait_expert_2pass_slot(int slot, uint32_t n_embd, float* out_y, std::string& err);
 
-    // Batched per-layer dispatch: every eligible (job, token) pair is recorded into ONE command buffer
+    // Batched per-layer dispatch: up to kRingSlots distinct experts recorded into ONE command buffer
     // (all K Pass 1 dispatches -> one barrier -> all K Pass 2 dispatches) and leaves with ONE vkQueueSubmit.
-    // Slots 0..n-1 provide each pair's descriptor sets and I/O buffers; they must be distinct within a batch.
+    // Each expert loads its weights ONCE and computes nt = 1..kMaxBatchNt token activations.
+    static constexpr int kMaxBatchNt = 8;
     struct BatchJob {
         int slot;
         const void* expert_blob;
         size_t expert_bytes;
         uint32_t n_embd, n_ff, up_off_bytes, down_off_bytes, tail_off_bytes;
-        const void* q8_0_act;
+        int nt;
+        const void* q8_0_act[kMaxBatchNt];
+        float* out[kMaxBatchNt];
     };
     bool submit_expert_2pass_batch(int n, const BatchJob* jobs, std::string& err);
-    bool wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_embd, float* const* outs,
-                                 std::string& err);
+    bool wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_embd, std::string& err);
 
     void shutdown();
 

@@ -106,8 +106,8 @@ static Buf alloc_host_buf(VkDevice dev, const VkPhysicalDeviceMemoryProperties& 
     return out;
 }
 
-struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
-struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
+struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, nt; };
+struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff, nt; };
 
 static VkPipeline make_pipe(VkDevice dev, VkPipelineLayout pl, const char* spv_path, VkShaderModule& sm_out) {
     auto spv = read_bin(spv_path);
@@ -127,7 +127,7 @@ static VkPipeline make_pipe(VkDevice dev, VkPipelineLayout pl, const char* spv_p
 }
 
 int main() {
-    const uint32_t n_embd = 256, n_ff = 512, num_active = 2;
+    const uint32_t n_embd = 256, n_ff = 512, num_active = 2, max_nt = 8;
     const uint32_t nb_embd = n_embd / 64, nb_ff = n_ff / 64;
     const size_t gu_bytes = static_cast<size_t>(n_ff) * nb_embd * 36;
     const size_t d_bytes  = static_cast<size_t>(n_embd) * nb_ff * 36;
@@ -176,10 +176,10 @@ int main() {
 
     Buf bw = alloc_host_buf(dev, mp, fn, exp_bytes * num_active);
     Buf bo = alloc_host_buf(dev, mp, fn, num_active * 4);
-    Buf bxq = alloc_host_buf(dev, mp, fn, n_embd);
-    Buf bxd = alloc_host_buf(dev, mp, fn, nb_embd * 2 * 4);
-    Buf bm = alloc_host_buf(dev, mp, fn, num_active * n_ff * 4);
-    Buf by = alloc_host_buf(dev, mp, fn, num_active * n_embd * 4);
+    Buf bxq = alloc_host_buf(dev, mp, fn, max_nt * n_embd);
+    Buf bxd = alloc_host_buf(dev, mp, fn, max_nt * nb_embd * 2 * 4);
+    Buf bm = alloc_host_buf(dev, mp, fn, max_nt * num_active * n_ff * 4);
+    Buf by = alloc_host_buf(dev, mp, fn, max_nt * num_active * n_embd * 4);
 
     std::mt19937 rng(7);
     std::uniform_int_distribution<int> bd(0, 255), sd(0x18, 0x48), ad(-32, 32);
@@ -196,8 +196,12 @@ int main() {
         float tail[4] = {0.8f, 1.1f, 0.6f, 0.0f};
         std::memcpy(base + tail_off, tail, 16);
     }
-    for (uint32_t i = 0; i < n_embd; ++i) static_cast<int8_t*>(bxq.ptr)[i] = static_cast<int8_t>(ad(rng));
-    for (uint32_t i = 0; i < nb_embd * 2; ++i) static_cast<float*>(bxd.ptr)[i] = fsd(rng);
+    std::vector<int8_t> all_xq(max_nt * n_embd);
+    std::vector<float> all_xd(max_nt * nb_embd * 2);
+    for (uint32_t i = 0; i < max_nt * n_embd; ++i) all_xq[i] = static_cast<int8_t>(ad(rng));
+    for (uint32_t i = 0; i < max_nt * nb_embd * 2; ++i) all_xd[i] = fsd(rng);
+    std::memcpy(bxq.ptr, all_xq.data(), all_xq.size());
+    std::memcpy(bxd.ptr, all_xd.data(), all_xd.size() * sizeof(float));
 
     // Layouts & pipelines
     VkDescriptorSetLayoutBinding b1[5]{}, b2[4]{};
@@ -242,77 +246,120 @@ int main() {
     VkFence fence; VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     vkCreateFence(dev, &fci, nullptr, &fence);
 
-    PC1 pc1{n_ff, nb_embd, num_active, (uint32_t)(up_off/4), (uint32_t)(tail_off/4), 0};
-    PC2 pc2{n_embd, nb_ff, num_active, (uint32_t)(down_off/4), (uint32_t)(tail_off/4), n_ff};
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    vkBeginCommandBuffer(cmd, &bi);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p1);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl1, 0, 1, &dss[0], 0, nullptr);
-    vkCmdPushConstants(cmd, pl1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
-    vkCmdDispatch(cmd, (n_ff + 3u)/4u, num_active, 1);
+    auto run_gpu = [&](uint32_t nt_val, uint32_t tok_offset, std::vector<float>& out_host) {
+        std::memcpy(bxq.ptr, all_xq.data() + tok_offset * n_embd, nt_val * n_embd);
+        std::memcpy(bxd.ptr, all_xd.data() + tok_offset * nb_embd * 2, nt_val * nb_embd * 2 * sizeof(float));
+        PC1 pc1{n_ff, nb_embd, num_active, (uint32_t)(up_off/4), (uint32_t)(tail_off/4), nt_val};
+        PC2 pc2{n_embd, nb_ff, num_active, (uint32_t)(down_off/4), (uint32_t)(tail_off/4), n_ff, nt_val};
+        vkResetCommandBuffer(cmd, 0);
+        vkResetFences(dev, 1, &fence);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cmd, &bi);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p1);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl1, 0, 1, &dss[0], 0, nullptr);
+        vkCmdPushConstants(cmd, pl1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+        vkCmdDispatch(cmd, (n_ff + 3u)/4u, num_active, 1);
 
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p2);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl2, 0, 1, &dss[1], 0, nullptr);
-    vkCmdPushConstants(cmd, pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
-    vkCmdDispatch(cmd, (n_embd + 3u)/4u, num_active, 1);
-    vkEndCommandBuffer(cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p2);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl2, 0, 1, &dss[1], 0, nullptr);
+        vkCmdPushConstants(cmd, pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
+        vkCmdDispatch(cmd, (n_embd + 3u)/4u, num_active, 1);
+        vkEndCommandBuffer(cmd);
 
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-    vk_check(vkQueueSubmit(q, 1, &si, fence), "submit");
-    vk_check(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "wait");
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        vk_check(vkQueueSubmit(q, 1, &si, fence), "submit");
+        vk_check(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "wait");
+        out_host.resize(num_active * nt_val * n_embd);
+        std::memcpy(out_host.data(), by.ptr, out_host.size() * sizeof(float));
+    };
 
-    // CPU reference
-    double max_abs = 0.0, dot = 0.0, ng = 0.0, nr = 0.0;
-    for (uint32_t e = 0; e < num_active; ++e) {
-        auto* base = static_cast<uint8_t*>(bw.ptr) + e * exp_bytes;
-        float tail[4]; std::memcpy(tail, base + tail_off, 16);
-        std::vector<float> mid(n_ff);
-        auto* g_blks = reinterpret_cast<block_nvfp4*>(base);
-        auto* u_blks = reinterpret_cast<block_nvfp4*>(base + up_off);
-        auto* d_blks = reinterpret_cast<block_nvfp4*>(base + down_off);
-        for (uint32_t r = 0; r < n_ff; ++r) {
-            double ag = 0.0, au = 0.0;
-            for (uint32_t ib = 0; ib < nb_embd; ++ib) {
-                for (int s = 0; s < 4; ++s) {
-                    float sx = static_cast<float*>(bxd.ptr)[ib*2 + (s>>1)];
-                    int dg = 0, du = 0;
-                    for (int k = 0; k < 8; ++k) {
-                        int x0 = static_cast<int8_t*>(bxq.ptr)[ib*64 + s*16 + k];
-                        int x1 = static_cast<int8_t*>(bxq.ptr)[ib*64 + s*16 + k + 8];
-                        dg += decode_e2m1_x2(g_blks[r*nb_embd+ib].qs[s*8+k] & 0xFu) * x0 + decode_e2m1_x2(g_blks[r*nb_embd+ib].qs[s*8+k] >> 4) * x1;
-                        du += decode_e2m1_x2(u_blks[r*nb_embd+ib].qs[s*8+k] & 0xFu) * x0 + decode_e2m1_x2(u_blks[r*nb_embd+ib].qs[s*8+k] >> 4) * x1;
-                    }
-                    ag += dg * (decode_ue4m3_x2(g_blks[r*nb_embd+ib].d[s]) * sx);
-                    au += du * (decode_ue4m3_x2(u_blks[r*nb_embd+ib].d[s]) * sx);
+    // Baseline nt=1 per token (0..max_nt-1)
+    std::vector<std::vector<float>> base_nt1(max_nt);
+    for (uint32_t t = 0; t < max_nt; ++t) run_gpu(1u, t, base_nt1[t]);
+
+    bool all_ok = true;
+    const uint32_t test_nts[] = {1u, 3u, 8u};
+    for (uint32_t nt_val : test_nts) {
+        std::vector<float> got_all;
+        run_gpu(nt_val, 0u, got_all);
+
+        // Bit-exact / 1-ULP check vs nt=1 per token
+        bool exact = true;
+        double max_vs1 = 0.0, max_ref_mag = 0.0;
+        for (uint32_t e = 0; e < num_active; ++e) {
+            for (uint32_t t = 0; t < nt_val; ++t) {
+                const float* got_ptr = got_all.data() + (e * nt_val + t) * n_embd;
+                const float* b1_ptr = base_nt1[t].data() + e * n_embd;
+                for (uint32_t ii = 0; ii < n_embd; ++ii) {
+                    max_vs1 = std::max(max_vs1, static_cast<double>(std::fabs(got_ptr[ii] - b1_ptr[ii])));
+                    max_ref_mag = std::max(max_ref_mag, static_cast<double>(std::fabs(b1_ptr[ii])));
+                    if (std::memcmp(&got_ptr[ii], &b1_ptr[ii], sizeof(float)) != 0) exact = false;
                 }
             }
-            float gs = static_cast<float>(ag) * tail[0], us = static_cast<float>(au) * tail[1];
-            mid[r] = (gs / (1.0f + std::exp(-gs))) * us;
         }
-        for (uint32_t r = 0; r < n_embd; ++r) {
-            double ad_sum = 0.0;
-            for (uint32_t ib = 0; ib < nb_ff; ++ib) {
-                for (int s = 0; s < 4; ++s) {
-                    double v = 0.0;
-                    for (int k = 0; k < 8; ++k) {
-                        v += decode_e2m1_f(d_blks[r*nb_ff+ib].qs[s*8+k] & 0xFu) * mid[ib*64 + s*16 + k];
-                        v += decode_e2m1_f(d_blks[r*nb_ff+ib].qs[s*8+k] >> 4) * mid[ib*64 + s*16 + k + 8];
+        double max_rel_vs1 = max_vs1 / (max_ref_mag + 1e-30);
+
+        // CPU reference
+        double max_abs = 0.0, dot = 0.0, ng = 0.0, nr = 0.0;
+        for (uint32_t e = 0; e < num_active; ++e) {
+            auto* base = static_cast<uint8_t*>(bw.ptr) + e * exp_bytes;
+            float tail[4]; std::memcpy(tail, base + tail_off, 16);
+            auto* g_blks = reinterpret_cast<block_nvfp4*>(base);
+            auto* u_blks = reinterpret_cast<block_nvfp4*>(base + up_off);
+            auto* d_blks = reinterpret_cast<block_nvfp4*>(base + down_off);
+            for (uint32_t t = 0; t < nt_val; ++t) {
+                const int8_t* xq = all_xq.data() + t * n_embd;
+                const float* xd = all_xd.data() + t * nb_embd * 2;
+                std::vector<float> mid(n_ff);
+                for (uint32_t r = 0; r < n_ff; ++r) {
+                    double ag = 0.0, au = 0.0;
+                    for (uint32_t ib = 0; ib < nb_embd; ++ib) {
+                        for (int s = 0; s < 4; ++s) {
+                            float sx = xd[ib*2 + (s>>1)];
+                            int dg = 0, du = 0;
+                            for (int k = 0; k < 8; ++k) {
+                                int x0 = xq[ib*64 + s*16 + k];
+                                int x1 = xq[ib*64 + s*16 + k + 8];
+                                dg += decode_e2m1_x2(g_blks[r*nb_embd+ib].qs[s*8+k] & 0xFu) * x0 + decode_e2m1_x2(g_blks[r*nb_embd+ib].qs[s*8+k] >> 4) * x1;
+                                du += decode_e2m1_x2(u_blks[r*nb_embd+ib].qs[s*8+k] & 0xFu) * x0 + decode_e2m1_x2(u_blks[r*nb_embd+ib].qs[s*8+k] >> 4) * x1;
+                            }
+                            ag += dg * (decode_ue4m3_x2(g_blks[r*nb_embd+ib].d[s]) * sx);
+                            au += du * (decode_ue4m3_x2(u_blks[r*nb_embd+ib].d[s]) * sx);
+                        }
                     }
-                    ad_sum += v * decode_ue4m3_f(d_blks[r*nb_ff+ib].d[s]);
+                    float gs = static_cast<float>(ag) * tail[0], us = static_cast<float>(au) * tail[1];
+                    mid[r] = (gs / (1.0f + std::exp(-gs))) * us;
+                }
+                for (uint32_t r = 0; r < n_embd; ++r) {
+                    double ad_sum = 0.0;
+                    for (uint32_t ib = 0; ib < nb_ff; ++ib) {
+                        for (int s = 0; s < 4; ++s) {
+                            double v = 0.0;
+                            for (int k = 0; k < 8; ++k) {
+                                v += decode_e2m1_f(d_blks[r*nb_ff+ib].qs[s*8+k] & 0xFu) * mid[ib*64 + s*16 + k];
+                                v += decode_e2m1_f(d_blks[r*nb_ff+ib].qs[s*8+k] >> 4) * mid[ib*64 + s*16 + k + 8];
+                            }
+                            ad_sum += v * decode_ue4m3_f(d_blks[r*nb_ff+ib].d[s]);
+                        }
+                    }
+                    double ref = ad_sum * tail[2];
+                    double got = got_all[(e * nt_val + t) * n_embd + r];
+                    max_abs = std::max(max_abs, std::fabs(got - ref));
+                    dot += got * ref; ng += got * got; nr += ref * ref;
                 }
             }
-            double ref = ad_sum * tail[2];
-            double got = static_cast<float*>(by.ptr)[e * n_embd + r];
-            max_abs = std::max(max_abs, std::fabs(got - ref));
-            dot += got * ref; ng += got * got; nr += ref * ref;
         }
+        double cos_sim = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
+        std::cout << std::fixed << std::setprecision(6)
+                  << "2-pass nt=" << nt_val << ": max_abs=" << max_abs
+                  << ", cosine=" << cos_sim
+                  << ", max_vs_nt1=" << max_vs1
+                  << ", max_rel_vs_nt1=" << std::scientific << max_rel_vs1
+                  << ", bit_exact_vs_nt1=" << (exact ? "YES" : "NO") << "\n";
+        if (!(cos_sim > 0.99999) || max_rel_vs1 > 1e-4) all_ok = false;
     }
-    double cos_sim = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
-    std::cout << std::fixed << std::setprecision(6)
-              << "2-pass full expert (single submit + barrier): max_abs=" << max_abs
-              << ", cosine=" << cos_sim << "\n";
-    return (cos_sim > 0.99999) ? 0 : 1;
+    return all_ok ? 0 : 1;
 }

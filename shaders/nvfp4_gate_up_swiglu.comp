@@ -13,7 +13,7 @@ layout(push_constant) uniform Params {
     uint num_active;      // missed experts batched in this submit
     uint up_off_u32;      // word offset from expert base to up matrix
     uint tail_off_u32;    // word offset from expert base to FP32 {s_gate, s_up, s_down, 0}
-    uint _pad0;
+    uint nt;              // tokens sharing this expert (1..8)
 } pc;
 
 layout(std430, binding = 0) readonly buffer WeightBuf {
@@ -164,6 +164,20 @@ float dot_block_nvfp4_prefetched(uint gd, uint gq0, uint gq1, uint gq2, uint gq3
          + float(g2) * (gs2 * xd1) + float(g3) * (gs3 * xd1);
 }
 
+void unpack_pair_e2m1(uint q0, uint q1, out int w0, out int w1, out int w2, out int w3) {
+    w0 = unpack_4_e2m1(q0 & 0xFu, (q0 >> 8) & 0xFu, (q0 >> 16) & 0xFu, (q0 >> 24) & 0xFu);
+    w1 = unpack_4_e2m1(q1 & 0xFu, (q1 >> 8) & 0xFu, (q1 >> 16) & 0xFu, (q1 >> 24) & 0xFu);
+    w2 = unpack_4_e2m1((q0 >> 4) & 0xFu, (q0 >> 12) & 0xFu, (q0 >> 20) & 0xFu, (q0 >> 28) & 0xFu);
+    w3 = unpack_4_e2m1((q1 >> 4) & 0xFu, (q1 >> 12) & 0xFu, (q1 >> 20) & 0xFu, (q1 >> 28) & 0xFu);
+}
+
+int dot_packed_pair(int w0, int w1, int w2, int w3, uint x_base) {
+    return dotPacked4x8EXT(w0, int(x_q[x_base + 0u]))
+         + dotPacked4x8EXT(w1, int(x_q[x_base + 1u]))
+         + dotPacked4x8EXT(w2, int(x_q[x_base + 2u]))
+         + dotPacked4x8EXT(w3, int(x_q[x_base + 3u]));
+}
+
 void main() {
     uint slot = gl_WorkGroupID.y;
     if (slot >= pc.num_active) return;
@@ -173,16 +187,57 @@ void main() {
 
     uint lane = gl_SubgroupInvocationID;
     uint sg_size = gl_SubgroupSize;
+    uint nt = (pc.nt == 0u) ? 1u : min(pc.nt, 8u);
 
     uint exp_base = expert_byte_off[slot] >> 2;
     uint row_stride = pc.num_blocks_embd * 9u;
     uint g_base = exp_base + row * row_stride;
     uint u_base = exp_base + pc.up_off_u32 + row * row_stride;
+    uint xq_tok_stride = pc.num_blocks_embd * 16u;
+    uint xd_tok_stride = pc.num_blocks_embd * 2u;
 
-    float acc_g = 0.0;
-    float acc_u = 0.0;
+    if (nt == 1u) {
+        float acc_g = 0.0;
+        float acc_u = 0.0;
+        for (uint ib = lane; ib < pc.num_blocks_embd; ib += sg_size) {
+            uint gb = g_base + ib * 9u;
+            uint ub = u_base + ib * 9u;
+            uint gd  = w_u32[gb];
+            uint gq0 = w_u32[gb + 1u]; uint gq1 = w_u32[gb + 2u];
+            uint gq2 = w_u32[gb + 3u]; uint gq3 = w_u32[gb + 4u];
+            uint gq4 = w_u32[gb + 5u]; uint gq5 = w_u32[gb + 6u];
+            uint gq6 = w_u32[gb + 7u]; uint gq7 = w_u32[gb + 8u];
+            uint ud  = w_u32[ub];
+            uint uq0 = w_u32[ub + 1u]; uint uq1 = w_u32[ub + 2u];
+            uint uq2 = w_u32[ub + 3u]; uint uq3 = w_u32[ub + 4u];
+            uint uq4 = w_u32[ub + 5u]; uint uq5 = w_u32[ub + 6u];
+            uint uq6 = w_u32[ub + 7u]; uint uq7 = w_u32[ub + 8u];
+            float u_val;
+            acc_g += dot_block_nvfp4_prefetched(gd, gq0, gq1, gq2, gq3, gq4, gq5, gq6, gq7,
+                                                ud, uq0, uq1, uq2, uq3, uq4, uq5, uq6, uq7,
+                                                ib, u_val);
+            acc_u += u_val;
+        }
+        float g = subgroupAdd(acc_g);
+        float u = subgroupAdd(acc_u);
+        if (lane == 0u) {
+            float s_gate = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32]);
+            float s_up   = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 1u]);
+            float gs = g * s_gate;
+            float us = u * s_up;
+            mid_f[slot * pc.n_ff + row] = (gs / (1.0 + exp(-gs))) * us;
+        }
+        return;
+    }
+
+    float acc_g[8];
+    float acc_u[8];
+    for (uint t = 0u; t < 8u; ++t) {
+        acc_g[t] = 0.0;
+        acc_u[t] = 0.0;
+    }
     for (uint ib = lane; ib < pc.num_blocks_embd; ib += sg_size) {
-        // Issue both gate and up weight loads upfront (2 blocks in flight per lane) to hide DDR5 latency.
+        // Issue both gate and up weight loads ONCE and reuse across all nt tokens.
         uint gb = g_base + ib * 9u;
         uint ub = u_base + ib * 9u;
         uint gd  = w_u32[gb];
@@ -195,20 +250,78 @@ void main() {
         uint uq2 = w_u32[ub + 3u]; uint uq3 = w_u32[ub + 4u];
         uint uq4 = w_u32[ub + 5u]; uint uq5 = w_u32[ub + 6u];
         uint uq6 = w_u32[ub + 7u]; uint uq7 = w_u32[ub + 8u];
-        float u_val;
-        acc_g += dot_block_nvfp4_prefetched(gd, gq0, gq1, gq2, gq3, gq4, gq5, gq6, gq7,
-                                            ud, uq0, uq1, uq2, uq3, uq4, uq5, uq6, uq7,
-                                            ib, u_val);
-        acc_u += u_val;
+
+        float gs0 = decode_ue4m3_basalt(gd & 0xFFu);
+        float gs1 = decode_ue4m3_basalt((gd >> 8) & 0xFFu);
+        float gs2 = decode_ue4m3_basalt((gd >> 16) & 0xFFu);
+        float gs3 = decode_ue4m3_basalt((gd >> 24) & 0xFFu);
+        float us0 = decode_ue4m3_basalt(ud & 0xFFu);
+        float us1 = decode_ue4m3_basalt((ud >> 8) & 0xFFu);
+        float us2 = decode_ue4m3_basalt((ud >> 16) & 0xFFu);
+        float us3 = decode_ue4m3_basalt((ud >> 24) & 0xFFu);
+
+        uint ib_x = ib * 16u;
+        uint ib_xd = ib * 2u;
+        float blk_g[8];
+        float blk_u[8];
+        int gw0, gw1, gw2, gw3, uw0, uw1, uw2, uw3;
+
+        // Sub-block 0: unpack weights ONCE, dot across all nt tokens.
+        unpack_pair_e2m1(gq0, gq1, gw0, gw1, gw2, gw3);
+        unpack_pair_e2m1(uq0, uq1, uw0, uw1, uw2, uw3);
+        for (uint t = 0u; t < 8u; ++t) {
+            if (t >= nt) break;
+            float xd0 = x_d[t * xd_tok_stride + ib_xd];
+            uint xb = t * xq_tok_stride + ib_x;
+            blk_g[t] = float(dot_packed_pair(gw0, gw1, gw2, gw3, xb)) * (gs0 * xd0);
+            blk_u[t] = float(dot_packed_pair(uw0, uw1, uw2, uw3, xb)) * (us0 * xd0);
+        }
+        // Sub-block 1
+        unpack_pair_e2m1(gq2, gq3, gw0, gw1, gw2, gw3);
+        unpack_pair_e2m1(uq2, uq3, uw0, uw1, uw2, uw3);
+        for (uint t = 0u; t < 8u; ++t) {
+            if (t >= nt) break;
+            float xd0 = x_d[t * xd_tok_stride + ib_xd];
+            uint xb = t * xq_tok_stride + ib_x + 4u;
+            blk_g[t] += float(dot_packed_pair(gw0, gw1, gw2, gw3, xb)) * (gs1 * xd0);
+            blk_u[t] += float(dot_packed_pair(uw0, uw1, uw2, uw3, xb)) * (us1 * xd0);
+        }
+        // Sub-block 2
+        unpack_pair_e2m1(gq4, gq5, gw0, gw1, gw2, gw3);
+        unpack_pair_e2m1(uq4, uq5, uw0, uw1, uw2, uw3);
+        for (uint t = 0u; t < 8u; ++t) {
+            if (t >= nt) break;
+            float xd1 = x_d[t * xd_tok_stride + ib_xd + 1u];
+            uint xb = t * xq_tok_stride + ib_x + 8u;
+            blk_g[t] += float(dot_packed_pair(gw0, gw1, gw2, gw3, xb)) * (gs2 * xd1);
+            blk_u[t] += float(dot_packed_pair(uw0, uw1, uw2, uw3, xb)) * (us2 * xd1);
+        }
+        // Sub-block 3
+        unpack_pair_e2m1(gq6, gq7, gw0, gw1, gw2, gw3);
+        unpack_pair_e2m1(uq6, uq7, uw0, uw1, uw2, uw3);
+        for (uint t = 0u; t < 8u; ++t) {
+            if (t >= nt) break;
+            float xd1 = x_d[t * xd_tok_stride + ib_xd + 1u];
+            uint xb = t * xq_tok_stride + ib_x + 12u;
+            acc_g[t] += blk_g[t] + float(dot_packed_pair(gw0, gw1, gw2, gw3, xb)) * (gs3 * xd1);
+            acc_u[t] += blk_u[t] + float(dot_packed_pair(uw0, uw1, uw2, uw3, xb)) * (us3 * xd1);
+        }
     }
 
-    float g = subgroupAdd(acc_g);
-    float u = subgroupAdd(acc_u);
+    float s_gate = 0.0;
+    float s_up = 0.0;
     if (lane == 0u) {
-        float s_gate = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32]);
-        float s_up   = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 1u]);
-        float gs = g * s_gate;
-        float us = u * s_up;
-        mid_f[slot * pc.n_ff + row] = (gs / (1.0 + exp(-gs))) * us;
+        s_gate = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32]);
+        s_up   = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 1u]);
+    }
+    for (uint t = 0u; t < 8u; ++t) {
+        if (t >= nt) break;
+        float g = subgroupAdd(acc_g[t]);
+        float u = subgroupAdd(acc_u[t]);
+        if (lane == 0u) {
+            float gs = g * s_gate;
+            float us = u * s_up;
+            mid_f[(slot * nt + t) * pc.n_ff + row] = (gs / (1.0 + exp(-gs))) * us;
+        }
     }
 }

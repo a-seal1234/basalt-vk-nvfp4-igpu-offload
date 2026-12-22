@@ -409,45 +409,52 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                (fmt.n_embd % 64) == 0 && (fmt.n_ff % 64) == 0);
         if (vk_2p_ok && is_nvfp4 && !d.prompt) {
             std::string derr;
-            // Batched single submit: every eligible (job, token) pair of the layer is recorded into ONE
-            // command buffer (all Pass 1 dispatches -> one barrier -> all Pass 2 dispatches) and leaves with
-            // ONE vkQueueSubmit; pairs beyond kRingSlots run in further batches, each after the previous
-            // batch's fence wait (slots must not be rewritten while a batch is still executing).
+            // Batched single submit with multi-token weight reuse: up to kRingSlots distinct experts per
+            // command buffer; each expert loads its weights ONCE and computes nt = 1..kMaxBatchNt activations.
             using VkBatchJob = basalt::vk_bridge::VkBridge::BatchJob;
-            constexpr int kMaxPairs = kMaxWindowEntries;   // pairs <= distinct-expert entries <= n
-            int pair_job[kMaxPairs], pair_tok[kMaxPairs];
-            int npairs = 0;
+            int vk_job[kMaxWindowEntries];
+            int nvk = 0;
             int fb_job[kMaxWindowEntries];
             int nfb = 0;
-            const int vk_max_nt = basalt::vk_bridge::get_vk_max_nt();
+            const int vk_max_nt = std::min(basalt::vk_bridge::get_vk_max_nt(),
+                                           basalt::vk_bridge::VkBridge::kMaxBatchNt);
             for (int j = 0; j < njobs; ++j) {
                 const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
                 bool vk_ok = jb.nt >= 1 && jb.nt <= vk_max_nt && jb.blob != nullptr;
                 for (int t = 0; vk_ok && t < jb.nt; ++t)
                     if (jb.nact[t] == nullptr || jb.out[t] == nullptr) vk_ok = false;
-                if (vk_ok) {
-                    if (npairs + jb.nt > kMaxPairs) vk_ok = false;   // cannot happen: pairs <= n <= kMaxWindowEntries
-                    else {
-                        basalt::vk_bridge::note_vk_job_nt(jb.nt);
-                        for (int t = 0; t < jb.nt; ++t) { pair_job[npairs] = j; pair_tok[npairs] = t; ++npairs; }
-                    }
+                if (vk_ok && nvk < kMaxWindowEntries) {
+                    basalt::vk_bridge::note_vk_job_nt(jb.nt);
+                    vk_job[nvk++] = j;
+                } else if (nfb < kMaxWindowEntries) {
+                    fb_job[nfb++] = j;
                 }
-                if (!vk_ok && nfb < kMaxWindowEntries) fb_job[nfb++] = j;
             }
             const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
             bool fb_ran = false;
             int i = 0;
-            while (i < npairs) {
-                const int n = std::min(basalt::vk_bridge::VkBridge::kRingSlots, npairs - i);
+            while (i < nvk) {
+                const int n = std::min(basalt::vk_bridge::VkBridge::kRingSlots, nvk - i);
                 VkBatchJob bj[basalt::vk_bridge::VkBridge::kRingSlots];
-                float* outs[basalt::vk_bridge::VkBridge::kRingSlots];
+                uint64_t batch_pairs = 0;
                 for (int k = 0; k < n; ++k) {
-                    const ExpertJobMulti& jb = d.jobs_multi[(size_t) pair_job[i + k]];
-                    const int t = pair_tok[i + k];
-                    bj[k] = VkBatchJob{k, jb.blob, (size_t) fmt.bytes,
-                                       (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
-                                       (uint32_t) fmt.up_off, (uint32_t) fmt.down_off, tail_off, jb.nact[t]};
-                    outs[k] = jb.out[t];
+                    const ExpertJobMulti& jb = d.jobs_multi[(size_t) vk_job[i + k]];
+                    VkBatchJob job{};
+                    job.slot = k;
+                    job.expert_blob = jb.blob;
+                    job.expert_bytes = (size_t) fmt.bytes;
+                    job.n_embd = (uint32_t) fmt.n_embd;
+                    job.n_ff = (uint32_t) fmt.n_ff;
+                    job.up_off_bytes = (uint32_t) fmt.up_off;
+                    job.down_off_bytes = (uint32_t) fmt.down_off;
+                    job.tail_off_bytes = tail_off;
+                    job.nt = jb.nt;
+                    for (int t = 0; t < jb.nt; ++t) {
+                        job.q8_0_act[t] = jb.nact[t];
+                        job.out[t] = jb.out[t];
+                    }
+                    bj[k] = job;
+                    batch_pairs += (uint64_t) jb.nt;
                 }
                 const bool sub_ok = vk_bridge.submit_expert_2pass_batch(n, bj, derr);
                 if (sub_ok && !fb_ran && nfb > 0) {
@@ -459,12 +466,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     }
                 }
                 if (sub_ok &&
-                    vk_bridge.wait_expert_2pass_batch(n, bj, (uint32_t) fmt.n_embd, outs, derr)) {
-                    g_vk_dispatches.fetch_add((uint64_t) n, std::memory_order_relaxed);
+                    vk_bridge.wait_expert_2pass_batch(n, bj, (uint32_t) fmt.n_embd, derr)) {
+                    g_vk_dispatches.fetch_add(batch_pairs, std::memory_order_relaxed);
                 } else {
-                    g_cpu_fallbacks.fetch_add((uint64_t) n, std::memory_order_relaxed);
+                    g_cpu_fallbacks.fetch_add(batch_pairs, std::memory_order_relaxed);
                     for (int k = 0; k < n; ++k) {
-                        ExpertJobMulti& fj = d.jobs_multi[(size_t) pair_job[i + k]];
+                        ExpertJobMulti& fj = d.jobs_multi[(size_t) vk_job[i + k]];
                         d.pool->run_split_multi_native(fmt, &fj, 1, !d.prompt);
                     }
                 }
