@@ -112,6 +112,58 @@ float dot_block_nvfp4(uint b_word, uint ib) {
          + float(d2) * (s2 * xd1) + float(d3) * (s3 * xd1);
 }
 
+float dot_block_nvfp4_prefetched(uint gd, uint gq0, uint gq1, uint gq2, uint gq3,
+                                 uint gq4, uint gq5, uint gq6, uint gq7,
+                                 uint ud, uint uq0, uint uq1, uint uq2, uint uq3,
+                                 uint uq4, uint uq5, uint uq6, uint uq7,
+                                 uint ib, out float out_u) {
+    float gs0 = decode_ue4m3_basalt(gd & 0xFFu);
+    float gs1 = decode_ue4m3_basalt((gd >> 8) & 0xFFu);
+    float gs2 = decode_ue4m3_basalt((gd >> 16) & 0xFFu);
+    float gs3 = decode_ue4m3_basalt((gd >> 24) & 0xFFu);
+
+    float us0 = decode_ue4m3_basalt(ud & 0xFFu);
+    float us1 = decode_ue4m3_basalt((ud >> 8) & 0xFFu);
+    float us2 = decode_ue4m3_basalt((ud >> 16) & 0xFFu);
+    float us3 = decode_ue4m3_basalt((ud >> 24) & 0xFFu);
+
+    uint x_base = ib * 16u;
+    float xd0 = x_d[ib * 2u];
+    float xd1 = x_d[ib * 2u + 1u];
+
+    uint x0 = x_q[x_base + 0u]; uint x1 = x_q[x_base + 1u];
+    uint x2 = x_q[x_base + 2u]; uint x3 = x_q[x_base + 3u];
+    uint x4 = x_q[x_base + 4u]; uint x5 = x_q[x_base + 5u];
+    uint x6 = x_q[x_base + 6u]; uint x7 = x_q[x_base + 7u];
+    uint x8 = x_q[x_base + 8u]; uint x9 = x_q[x_base + 9u];
+    uint x10 = x_q[x_base + 10u]; uint x11 = x_q[x_base + 11u];
+    uint x12 = x_q[x_base + 12u]; uint x13 = x_q[x_base + 13u];
+    uint x14 = x_q[x_base + 14u]; uint x15 = x_q[x_base + 15u];
+
+    int g0 = dot_nibble_word(gq0, x0, false) + dot_nibble_word(gq1, x1, false)
+           + dot_nibble_word(gq0, x2, true)  + dot_nibble_word(gq1, x3, true);
+    int g1 = dot_nibble_word(gq2, x4, false) + dot_nibble_word(gq3, x5, false)
+           + dot_nibble_word(gq2, x6, true)  + dot_nibble_word(gq3, x7, true);
+    int g2 = dot_nibble_word(gq4, x8, false) + dot_nibble_word(gq5, x9, false)
+           + dot_nibble_word(gq4, x10, true) + dot_nibble_word(gq5, x11, true);
+    int g3 = dot_nibble_word(gq6, x12, false) + dot_nibble_word(gq7, x13, false)
+           + dot_nibble_word(gq6, x14, true)  + dot_nibble_word(gq7, x15, true);
+
+    int u0 = dot_nibble_word(uq0, x0, false) + dot_nibble_word(uq1, x1, false)
+           + dot_nibble_word(uq0, x2, true)  + dot_nibble_word(uq1, x3, true);
+    int u1 = dot_nibble_word(uq2, x4, false) + dot_nibble_word(uq3, x5, false)
+           + dot_nibble_word(uq2, x6, true)  + dot_nibble_word(uq3, x7, true);
+    int u2 = dot_nibble_word(uq4, x8, false) + dot_nibble_word(uq5, x9, false)
+           + dot_nibble_word(uq4, x10, true) + dot_nibble_word(uq5, x11, true);
+    int u3 = dot_nibble_word(uq6, x12, false) + dot_nibble_word(uq7, x13, false)
+           + dot_nibble_word(uq6, x14, true)  + dot_nibble_word(uq7, x15, true);
+
+    out_u = float(u0) * (us0 * xd0) + float(u1) * (us1 * xd0)
+          + float(u2) * (us2 * xd1) + float(u3) * (us3 * xd1);
+    return float(g0) * (gs0 * xd0) + float(g1) * (gs1 * xd0)
+         + float(g2) * (gs2 * xd1) + float(g3) * (gs3 * xd1);
+}
+
 void main() {
     uint slot = gl_WorkGroupID.y;
     if (slot >= pc.num_active) return;
@@ -130,8 +182,24 @@ void main() {
     float acc_g = 0.0;
     float acc_u = 0.0;
     for (uint ib = lane; ib < pc.num_blocks_embd; ib += sg_size) {
-        acc_g += dot_block_nvfp4(g_base + ib * 9u, ib);
-        acc_u += dot_block_nvfp4(u_base + ib * 9u, ib);
+        // Issue both gate and up weight loads upfront (2 blocks in flight per lane) to hide DDR5 latency.
+        uint gb = g_base + ib * 9u;
+        uint ub = u_base + ib * 9u;
+        uint gd  = w_u32[gb];
+        uint gq0 = w_u32[gb + 1u]; uint gq1 = w_u32[gb + 2u];
+        uint gq2 = w_u32[gb + 3u]; uint gq3 = w_u32[gb + 4u];
+        uint gq4 = w_u32[gb + 5u]; uint gq5 = w_u32[gb + 6u];
+        uint gq6 = w_u32[gb + 7u]; uint gq7 = w_u32[gb + 8u];
+        uint ud  = w_u32[ub];
+        uint uq0 = w_u32[ub + 1u]; uint uq1 = w_u32[ub + 2u];
+        uint uq2 = w_u32[ub + 3u]; uint uq3 = w_u32[ub + 4u];
+        uint uq4 = w_u32[ub + 5u]; uint uq5 = w_u32[ub + 6u];
+        uint uq6 = w_u32[ub + 7u]; uint uq7 = w_u32[ub + 8u];
+        float u_val;
+        acc_g += dot_block_nvfp4_prefetched(gd, gq0, gq1, gq2, gq3, gq4, gq5, gq6, gq7,
+                                            ud, uq0, uq1, uq2, uq3, uq4, uq5, uq6, uq7,
+                                            ib, u_val);
+        acc_u += u_val;
     }
 
     float g = subgroupAdd(acc_g);
