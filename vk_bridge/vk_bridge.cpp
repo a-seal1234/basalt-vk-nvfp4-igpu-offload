@@ -804,6 +804,105 @@ bool VkBridge::dispatch_expert_2pass(const void* expert_blob,
     return true;
 }
 
+bool VkBridge::submit_expert_2pass_async(const void* expert_blob,
+                                         size_t expert_bytes,
+                                         uint32_t n_embd,
+                                         uint32_t n_ff,
+                                         uint32_t up_off_bytes,
+                                         uint32_t down_off_bytes,
+                                         uint32_t tail_off_bytes,
+                                         const void* q8_0_act,
+                                         std::string& err) {
+    if (!impl_ || !impl_->ready_2pass) { err = "2-pass pipeline not ready"; return false; }
+    if (expert_bytes > impl_->buf_w_2p.size || n_embd % 64u != 0u || n_ff % 64u != 0u) {
+        err = "Invalid expert geometry for 2-pass async submit";
+        return false;
+    }
+    const uint32_t nb_embd = n_embd / 64u;
+    const uint32_t nb_ff   = n_ff / 64u;
+
+    VkBuffer w_buf = impl_->buf_w_2p.buffer;
+    VkDeviceSize w_sz = impl_->buf_w_2p.size;
+    uint32_t off_in_buf = 0u;
+    bool found_layer = false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(expert_blob);
+    for (const auto& lb : impl_->layers) {
+        if (lb.buffer == VK_NULL_HANDLE || !lb.ptr) continue;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(lb.ptr);
+        if (addr >= base && (addr - base + expert_bytes) <= lb.size) {
+            const uint32_t off = static_cast<uint32_t>(addr - base);
+            if ((off & 3u) == 0u) {
+                w_buf = lb.buffer;
+                w_sz = lb.size;
+                off_in_buf = off;
+                found_layer = true;
+                break;
+            }
+        }
+    }
+    if (!found_layer) {
+        std::memcpy(impl_->buf_w_2p.ptr, expert_blob, expert_bytes);
+    }
+
+    if (w_buf != impl_->last_w_buf) {
+        VkDescriptorBufferInfo dbi_w{w_buf, 0, w_sz};
+        VkWriteDescriptorSet uw[2]{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, impl_->ds_gu, 0, 0, 1,
+             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi_w, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, impl_->ds_dn, 0, 0, 1,
+             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi_w, nullptr},
+        };
+        vkUpdateDescriptorSets(impl_->device, 2, uw, 0, nullptr);
+        impl_->last_w_buf = w_buf;
+    }
+
+    static_cast<uint32_t*>(impl_->buf_off.ptr)[0] = off_in_buf;
+    unpack_q8_0_to_soa(q8_0_act, nb_embd * 2u,
+                       static_cast<int8_t*>(impl_->buf_xq.ptr),
+                       static_cast<float*>(impl_->buf_xd.ptr));
+
+    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
+    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
+    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 0u};
+    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff};
+
+    vkResetCommandBuffer(impl_->cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+    vkBeginCommandBuffer(impl_->cmd, &bi);
+    vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_gu);
+    vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_gu, 0, 1, &impl_->ds_gu, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd, impl_->pl_gu, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+    vkCmdDispatch(impl_->cmd, (n_ff + 3u) / 4u, 1u, 1u);
+
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+    vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+
+    vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_dn);
+    vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &impl_->ds_dn, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
+    vkCmdDispatch(impl_->cmd, (n_embd + 3u) / 4u, 1u, 1u);
+    vkEndCommandBuffer(impl_->cmd);
+
+    vkResetFences(impl_->device, 1, &impl_->fence);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &impl_->cmd, 0, nullptr};
+    if (vkQueueSubmit(impl_->queue, 1, &si, impl_->fence) != VK_SUCCESS) {
+        err = "2-pass async submit failed";
+        return false;
+    }
+    return true;
+}
+
+bool VkBridge::wait_expert_2pass(uint32_t n_embd, float* out_y, std::string& err) {
+    if (!impl_ || !impl_->ready_2pass) { err = "2-pass pipeline not ready"; return false; }
+    if (vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        err = "2-pass async wait failed";
+        return false;
+    }
+    std::memcpy(out_y, impl_->buf_out.ptr, static_cast<size_t>(n_embd) * sizeof(float));
+    return true;
+}
+
 void set_vk_offload_enabled(bool enabled) { g_vk_offload_enabled = enabled; }
 bool is_vk_offload_enabled() { return g_vk_offload_enabled; }
 

@@ -409,21 +409,45 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (vk_2p_ok && is_nvfp4 && !d.prompt) {
             std::string derr;
             bool all_ok = true;
+            // Async missed-first: submit first eligible NVFP4 job immediately, overlap any CPU fallbacks
+            // before calling wait_expert_2pass.
+            int async_j = -1;
             for (int j = 0; j < njobs; ++j) {
                 const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
                 if (jb.nt == 1 && jb.blob != nullptr && jb.nact[0] != nullptr && jb.out[0] != nullptr) {
                     const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
-                    if (vk_bridge.dispatch_expert_2pass(jb.blob, fmt.bytes,
-                                                        (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
-                                                        (uint32_t) fmt.up_off, (uint32_t) fmt.down_off,
-                                                        tail_off, jb.nact[0], jb.out[0], derr)) {
-                        g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
+                    if (async_j >= 0) {
+                        const ExpertJobMulti& ajb = d.jobs_multi[(size_t) async_j];
+                        if (vk_bridge.wait_expert_2pass((uint32_t) fmt.n_embd, ajb.out[0], derr)) {
+                            g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            all_ok = false;
+                            g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                            d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&ajb), 1, !d.prompt);
+                        }
+                        async_j = -1;
+                    }
+                    if (vk_bridge.submit_expert_2pass_async(jb.blob, fmt.bytes,
+                                                           (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
+                                                           (uint32_t) fmt.up_off, (uint32_t) fmt.down_off,
+                                                           tail_off, jb.nact[0], derr)) {
+                        async_j = j;
                         continue;
                     }
                 }
                 all_ok = false;
                 g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
                 d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&jb), 1, !d.prompt);
+            }
+            if (async_j >= 0) {
+                const ExpertJobMulti& ajb = d.jobs_multi[(size_t) async_j];
+                if (vk_bridge.wait_expert_2pass((uint32_t) fmt.n_embd, ajb.out[0], derr)) {
+                    g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    all_ok = false;
+                    g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                    d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&ajb), 1, !d.prompt);
+                }
             }
             (void) all_ok;
             goto after_pool_run;

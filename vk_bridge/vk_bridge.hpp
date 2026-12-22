@@ -60,6 +60,18 @@ public:
                                float* out_y,
                                std::string& err);
 
+    // Non-blocking async split: submit immediately, wait only before consuming out_y.
+    bool submit_expert_2pass_async(const void* expert_blob,
+                                   size_t expert_bytes,
+                                   uint32_t n_embd,
+                                   uint32_t n_ff,
+                                   uint32_t up_off_bytes,
+                                   uint32_t down_off_bytes,
+                                   uint32_t tail_off_bytes,
+                                   const void* q8_0_act,
+                                   std::string& err);
+    bool wait_expert_2pass(uint32_t n_embd, float* out_y, std::string& err);
+
     void shutdown();
 
 private:
