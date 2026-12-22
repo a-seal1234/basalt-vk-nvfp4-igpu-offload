@@ -4,9 +4,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <sys/stat.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1097,6 +1100,43 @@ int get_vk_no_spin() { return g_vk_no_spin.load(std::memory_order_relaxed); }
 
 void set_vk_max_nt(int max_nt) { g_vk_max_nt.store(std::clamp(max_nt, 1, 8), std::memory_order_relaxed); }
 int get_vk_max_nt() { return g_vk_max_nt.load(std::memory_order_relaxed); }
+
+namespace {
+struct ConfigWatcher {
+    std::atomic<bool> stop{false};
+    std::thread thr;
+    time_t last_mtime = 0;
+
+    ConfigWatcher() {
+        thr = std::thread([this] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                struct stat st{};
+                if (stat("/tmp/basalt_vk_config", &st) == 0 && st.st_mtime != last_mtime) {
+                    last_mtime = st.st_mtime;
+                    std::ifstream f("/tmp/basalt_vk_config");
+                    std::string line;
+                    while (std::getline(f, line)) {
+                        auto eq = line.find('=');
+                        if (eq == std::string::npos) continue;
+                        std::string k = line.substr(0, eq);
+                        std::string v = line.substr(eq + 1);
+                        int val = std::atoi(v.c_str());
+                        if (k == "offload") set_vk_offload_enabled(val != 0);
+                        else if (k == "no_spin") set_vk_no_spin(val);
+                        else if (k == "max_nt") set_vk_max_nt(val);
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        });
+    }
+    ~ConfigWatcher() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thr.joinable()) thr.join();
+    }
+};
+ConfigWatcher g_cfg_watcher;
+} // namespace
 
 void unpack_q8_0_to_soa(const void* q8_0_ptr, size_t num_q8_blocks, int8_t* x_q_out, float* x_d_out) {
     const auto* src = static_cast<const uint8_t*>(q8_0_ptr);
