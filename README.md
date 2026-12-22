@@ -2,19 +2,30 @@
 
 ## Fork: Vulkan NVFP4 MoE Expert Offload — AMD iGPU + NVIDIA dGPU
 
-**What this fork does.** Zero-duplicate **Vulkan NVFP4 MoE expert offload**: overflow experts stay a single copy in system RAM and an **AMD iGPU (RADV / Mesa)** reads them zero-copy through native GTT, alongside the **NVIDIA CUDA dGPU** — built for **Hardware Isolation**, reclaiming CPU cores for parallel compile / browser / desktop workloads instead of burning them on expert matvecs. Branch `vulkan-igpu-offload` @ `a94077e14`; the upstream README is preserved in full below this banner.
+**What this fork does.** Zero-duplicate **Vulkan NVFP4 MoE expert offload**: overflow experts stay a single copy in system RAM and an **AMD iGPU (RADV / Mesa)** reads them zero-copy through native GTT, alongside the **NVIDIA CUDA dGPU** — built for **Hardware Isolation**, reclaiming CPU cores for parallel compile / browser / desktop workloads instead of burning them on expert matvecs. Branch `vulkan-igpu-offload` @ `96a050616`; the upstream README is preserved in full below this banner.
 
-**Key engineering discovery.** The `amdgpu` CS ioctl `userptr` path (`VK_EXT_external_memory_host`) validates imported host pages super-linearly: `144 MiB → 0.19 ms`, `7.7 GiB → 2.70 ms`, `14.8 GiB → 13.0 ms` per submit. Switching `complement_arena_` to **native Vulkan GTT** (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) cut submit latency **`2,759 → 11.9 µs` (`232×`)** in `submit_lat.cpp`, and **`56–66 µs`** live under `basalt serve`.
+**Hardware:** **AMD Ryzen 5 8600G** (6 cores) + **Radeon 760M** (`RADV PHOENIX`, `gfx1103`), **32 GB DDR5-5600 EXPO ON** (`MCLK 2800 MHz`), **NVIDIA GeForce RTX 5060 Ti 16GB** (`PCIe Gen4 x8`, CUDA `13.5`).
 
-**Verified progression** (`4 × 512` tok, MTP ON, `--vram-reserve-mib 384`, Radeon 760M + RTX 5060 Ti 16GB):
+**Key engineering discoveries.**
+1. The `amdgpu` CS ioctl `userptr` path (`VK_EXT_external_memory_host`) validates imported host pages super-linearly (`144 MiB → 0.19 ms`, `7.7 GiB → 2.70 ms`, `14.8 GiB → 13.0 ms`). Switching both `complement_arena_` (`339576289`) and the 40 ring I/O buffers (`1be7cc128`) to **native Vulkan GTT** (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) cut `vkQueueSubmit` **`2,759 → 8.7 µs` live** (`11.9 µs` in `submit_lat.cpp`).
+2. Replacing blocking `vkWaitForFences` with a **native `HOST_COHERENT` done-flag spin-poll** (`8de08c931`, `fence_spin=2`) eliminated the ~40.5 µs kernel/hardware syncobj fence signal latency (`40.5 → ~0 µs`).
+3. Locking iGPU DPM `sclk` to **`high` (`2799 MHz`)** cuts `gpu_total_us` **`473.6 → 190.3 µs` (`2.49×`)** vs `auto` (`800 MHz`); combined with multi-token weight reuse (`ea8980d29`) and Pass 2 Wave32 3-row/sg lane packing (`6cf100c98`), effective DDR5 read bandwidth reached **`35.5–41.2 GB/s`**.
+
+**Verified progression** (`4 × 512` tok, MTP ON, `--resident-budget-gib 7`, `--vram-reserve-mib 384`, `dpm=high` where noted):
 
 | Stage | Agg tok/s | Key numbers |
 |---|---|---|
 | Unbatched `userptr` (`fe7f6e956`) | ~35 | `avg_submit_us = 2,700 µs` |
 | Batched `userptr` (`cf82bd9e4`) | ~95 (`2.7×`) | `avg_batch_k = 2.27`, `85.5%` CPU, `5.15/6` cores free |
-| Native GTT (`339576289`, `vk_nt8_s1`) | **220.5** (`6.3×`) | `56.0 µs` submit, `99.72%` offload, `56.3%` CPU, `5.44/6` cores free |
-| Matched `--resident-budget-gib 7` (`339576289`) | **261.5** | `avg_wait_us = 408.0 µs` |
-| `cpu_spin` reference (no offload) | 330.4 | `170.4%` avg / **`606.1%` peak** CPU, `4.30/6` cores free |
+| Native GTT (`339576289`, `vk_nt8_s1`) | 220.5 (`6.3×`) | `56.0 µs` submit, `99.72%` offload, `56.3%` CPU, `5.44/6` free |
+| `#0`–`#2` Calibrated TS + multi-token (`ea8980d29`) | 255.3 | `sclk=high`, `gpu_total 190 → 120 µs`, `submit 62.3 µs` |
+| `#3` Pass 2 3-row/sg packing (`6cf100c98`) | 273.7 | `pass2 74.5 → 31.4 µs` (`2.37×`), `eff 35.5 GB/s` |
+| `#4` `HOST_COHERENT` done flag (`8de08c931`) | 281.6 | `fence_wakeup 40.5 → -0.2 µs`, `wait 172 → 140 µs`, `4.99/6` free |
+| `#5` Native GTT I/O buffers (`1be7cc128`) | **289.8** | `vkQueueSubmit 61.6 → 8.7 µs` (`7.1×`), `qd 47.0 µs`, `4.99/6` free |
+| `#6` `min_pairs=4` knob (`96a050616`) | **312.1** | `vk_submits 3811 → 608` (`-6.3×`), `dup 65.6%`, `4.91/6` free |
+| `cpu no_spin=1` reference (`offload=0`) | **363.1** | `117.6%` CPU, `4.82/6` free, `32.8W` APU, `11.5 GiB` RSS |
+
+**Long-run real-world check** (`4` distinct prompts, `0%` prefix cache, `pp 1.5–1.8K`, `4 × 3,328` max out ≈ `13K` tok): Vulkan `min_pairs=1` held **`206.1 tok/s` (`85.6%` of CPU `240.8 tok/s`)**, **`99.76%` offload**, **`40.86 GB/s`** (`41.19 GB/s` at `min_pairs=4`), **`52,974` submits**, **`max_wait 0.584 ms`**, **`-7.0 GiB` MaxRSS**, and **`+0.31` CPU core reclaimed** (`4.98` vs `4.67/6` free).
 
 **Quick build & run:**
 
@@ -22,7 +33,8 @@
 cmake --preset release -DBASALT_VULKAN_OFFLOAD=ON   # bridge is OFF by default; needs glslc or glslangValidator
 cmake --build --preset release
 
-printf 'no_spin=0\n' > /tmp/basalt_vk_config       # live hot-switch, zero model reload: offload=0|1, no_spin=0|1|50, max_nt=1..8
+# Live hot-switch (zero model reload): offload, no_spin, max_nt, ts, fence_spin, min_k, min_pairs
+printf 'offload=1\nno_spin=1\nmax_nt=8\nts=0\nfence_spin=2\nmin_pairs=1\n' > /tmp/basalt_vk_config
 
 bin/basalt serve --model models/Qwen4-35B-A3B-NVFP4.basalt \
   --host-backend vulkan --resident-budget-gib 7 --vram-reserve-mib 384 \
@@ -30,7 +42,7 @@ bin/basalt serve --model models/Qwen4-35B-A3B-NVFP4.basalt \
   --ram-reserve-mib 4096 --gpu 0
 ```
 
-Live stats land in `/tmp/basalt_vk_stats.log` (`vk_submits`, `avg_batch_k`, `offload_pct`, …); `BASALT_VK_NO_GTT=1` A/B-tests against the old `userptr` import path. Full architecture, gotchas, tested negative results and roadmap: **[docs/vulkan_igpu_offload.md](docs/vulkan_igpu_offload.md)**.
+Live stats land in `/tmp/basalt_vk_stats.log` (`vk_submits`, `avg_batch_k`, `offload_pct`, `fence_wakeup_us`, `queue_delay_us`, `avg_vk_submit_us`, `eff_gbps`, …); `BASALT_VK_NO_GTT=1` A/B-tests against the old `userptr` import path. Full architecture, gotchas, tested negative results (including the RADV `gfx1103` persistent-doorbell GL2 coherency stall), and roadmap: **[docs/vulkan_igpu_offload.md](docs/vulkan_igpu_offload.md)**.
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark

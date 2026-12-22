@@ -1,6 +1,6 @@
 # Basalt `vulkan-igpu-offload` — Design, Benchmarks & Roadmap
 
-> Public fork of `jesdga95/basalt` (MIT, C++/CMake, upstream base `0eabb87632`) adding a **zero-copy Vulkan NVFP4 Bridge Kernel** to offload overflow MoE experts from CPU RAM onto an **AMD Radeon 760M iGPU (RADV / Mesa)** alongside an **NVIDIA RTX 5060 Ti 16GB (CUDA 13.5)**. Branch HEAD: `a94077e14`.
+> Public fork of `jesdga95/basalt` (MIT, C++/CMake, upstream base `0eabb87632`) adding a **zero-copy Vulkan NVFP4 Bridge Kernel** to offload overflow MoE experts from CPU RAM onto an **AMD Radeon 760M iGPU (`RADV PHOENIX`, `gfx1103`)** alongside an **NVIDIA RTX 5060 Ti 16GB (CUDA 13.5)** on **AMD Ryzen 5 8600G + DDR5-5600 EXPO ON (`MCLK 2800 MHz`)**. Branch HEAD: `96a050616`.
 
 **Primary goal:** **Hardware Isolation** (reclaim CPU cores for parallel compile/test/browser/Electron/Hyprland) — *not* chasing peak `tok/s` at any cost.
 
@@ -8,7 +8,7 @@
 
 ## 1. Current Verified State
 
-- **Branch:** `vulkan-igpu-offload` (HEAD `a94077e14`; `main` untouched)
+- **Branch:** `vulkan-igpu-offload` (HEAD `96a050616`; `main` untouched)
 - **Checkpoints:**
   - `0eabb87632` — Upstream `basalt 0.10.0` baseline
   - `6c28bcdf0` — Sync 2-pass NVFP4 + startup zero-copy `ram_[l]` + `BASALT_VK_NO_SPIN` env (later superseded, see §6.9)
@@ -19,8 +19,17 @@
   - `fe7f6e956` — Added `BASALT_VULKAN_OFFLOAD=1` to `expert_source_complement.cpp` & `expert_tier_ram.cpp` (first *true* `basalt serve` Vulkan offload, `vk_dispatches > 0`)
   - `cf82bd9e4` — Batched per-layer submits (`submit_expert_2pass_batch` / `wait_expert_2pass_batch`, `35 → 95 tok/s`, **`2.7×`**)
   - `339576289` — **Native Vulkan GTT arena backing (`complement_arena_`, `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`, type 5)** eliminating `amdgpu` `userptr` ioctl tax (`2,759 → 11.9 µs` microbench / `56.0 µs` live, **`95 → 220.5 tok/s`**, **`99.72%` offload**, **`5.44 / 6` CPU cores free**)
-  - **`a94077e14` (HEAD)** — **Dynamic GTT budget:** the fixed `13 GiB` guard is replaced by `min(gtt_free − 1 GiB, MemAvailable − ram_reserve)` (§3.1)
-- **Runtime Hot-Switch Control File:** `/tmp/basalt_vk_config` (`offload=0|1`, `max_nt=1..8`, `no_spin=0|1|50`) switches live inside a running `basalt serve` process with zero model reload (200 ms mtime watcher; a file present at startup is read on the first tick). `BASALT_VK_NO_GTT=1` toggles back to the `userptr` path for A/B testing. **The old `BASALT_VK_NO_SPIN` env var is no longer read** — use the `no_spin` key (§6.9).
+  - `a94077e14` — **Dynamic GTT budget:** the fixed `13 GiB` guard is replaced by `min(gtt_free − 1 GiB, MemAvailable − ram_reserve)` (§3.1)
+  - `71cff7bf0` — Overlap CPU fallbacks with Vulkan batch, dedupe `q8_0` unpack, hoist `vkCmdBindPipeline`
+  - `32fe4d57c` — Hardware dashboard card for AMD iGPU & Vulkan offload
+  - `df97625ce` — **`#0`** Upfront MLP prefetch in gate/up and 2-block prefetch in down shader (`+20.0% tok/s`, `-42.9 µs` wait)
+  - `6eb66f07a` — **`#1`** Calibrated GPU timestamps (`ts=0` default) and real `nt` / `dup_pct` stats
+  - `ea8980d29` — **`#2`** Multi-token weight reuse (`nt=1..8`, hoisted decode, `gpu_total 190 → 120 µs`)
+  - `6cf100c98` — **`#3`** Pass 2 Wave32 3-row/sg lane packing (`pass2 74.5 → 31.4 µs`, **`2.37×`**, `eff 35.5 GB/s`)
+  - `8de08c931` — **`#4`** Native GTT `HOST_COHERENT` done-flag spin-poll (`fence_spin=2` default; `fence_wakeup 40.5 → -0.2 µs`, `wait 172 → 140 µs`, **`281.6 tok/s`**)
+  - `1be7cc128` — **`#5`** Native Vulkan GTT for all 40 ring + legacy I/O buffers (`vkQueueSubmit 61.6 → 8.7 µs`, **`7.1×`**, `queue_delay 60.9 → 47.9 µs`, **`288.3–289.8 tok/s`**)
+  - **`96a050616` (HEAD)** — **`#6`** Runtime `min_k` / `min_pairs` threshold knobs (default `1`; `min_pairs=4` routes tiny misses straight to CPU AVX-512 → **`312.1 tok/s`**, **`+7.7%`** on `4×512`)
+- **Runtime Hot-Switch Control File:** `/tmp/basalt_vk_config` (`offload=0|1`, `max_nt=1..8`, `no_spin=0|1|50`, `ts=0|1`, `fence_spin=0|1|2`, `min_k=N`, `min_pairs=N`) switches live inside a running `basalt serve` process with zero model reload (200 ms mtime watcher; a file present at startup is read on the first tick). `BASALT_VK_NO_GTT=1` toggles back to the `userptr` path for A/B testing. **The old `BASALT_VK_NO_SPIN` env var is no longer read** — use the `no_spin` key (§6.9).
 - **Live Stats & Diagnostics:** `/tmp/basalt_vk_stats.log` (`vk_submits`, `vk_dispatches`, `avg_batch_k`, `avg_prep/submit/wait/copy_us`, `offload_pct`) and `/tmp/basalt_vk_diag.log` — including one `gtt_guard req=… gtt_free=… ram_avail=… ram_reserve=… budget=… allow=…` line per arena request from the dynamic budget; never rely on `std::atexit` under `basalt serve`.
 
 ### Recommended Daily-Driver Launch
@@ -44,9 +53,9 @@ basalt/bin/basalt serve \
 | Component | Spec / Driver |
 |---|---|
 | **OS / Compositor** | CachyOS (Linux, Wayland / Hyprland) |
-| **CPU + iGPU** | AMD Ryzen 5 8600G (6 cores) + `AMD Radeon 760M Graphics (RADV PHOENIX)` (`/dev/dri/renderD129`, `Mesa 26.3.2-arch3.2`, Vulkan `1.4.363`) |
+| **CPU + iGPU** | AMD Ryzen 5 8600G (6 cores) + `AMD Radeon 760M Graphics (RADV PHOENIX, gfx1103)` (`/dev/dri/renderD129`, `Mesa 26.3.2-arch3.2`, Vulkan `1.4.370`) |
 | **dGPU** | `NVIDIA GeForce RTX 5060 Ti 16GB` (`PCIe Gen4 x8`, Driver `620.85.02`, CUDA `13.5`) |
-| **RAM** | 32 GB DDR5 (~29–30 GiB usable) |
+| **RAM** | 32 GB **DDR5-5600 EXPO ON (`MCLK 2800 MHz`)** (~29–30 GiB usable) |
 | **Model** | `Qwen4-35B-A3B-NVFP4.basalt` (`7.7 GiB` default complement / `14.80 GiB` @ `262K`) |
 
 ### Confirmed RADV Capabilities & Limits (`vulkaninfo` / `submit_lat.cpp`)
@@ -102,17 +111,35 @@ budget = min(gtt_free − 1 GiB,  MemAvailable − ram_reserve)
 | `submit_lat.cpp` (**8 GiB `HOST_POINTER` userptr**) | `avg_submit_us = 2,759.09 us`, `avg_wait_us = 76.86 us` |
 | `submit_lat.cpp` (**8 GiB native Vulkan GTT**) | **`avg_submit_us = 11.92 us`** (**`232×` faster**), `avg_wait_us = 43.00 us` |
 
-### `basalt serve` 4-Slot HTTP Progression (`4 × 512` tok, MTP ON, `--vram-reserve-mib 384`, REAL Offload)
-| Stage / Mode | Agg `tok/s` | `vk_submits` | `avg_batch_k` | `avg_submit_us` | `avg_wait_us` | `Offload%` | `%CPU` (avg / peak) | Cores Free (`/6`) | `%iGPU` (avg / peak) | `MaxRSS MiB` |
-|---|---|---|---|---|---|---|---|---|---|---|
-| **Unbatched `userptr`** (`fe7f6e956`) | `~35` | `~18,941` | `1.0` | `2,699.95 us` | `76.46 us` | `96.2%` | — | — | — | — |
-| **Batched `userptr`** (`cf82bd9e4`) | `~95` (**`2.7×`**) | `4,875` | `2.27` | `2,760.9 us` | `415.6 us` | `91.4%` | `85.5%` | `5.15` | `7.4%` | — |
-| **Native GTT `vk_nt8_s50`** (`339576289`) | **`184.5`** (`45.2–46.7`/slot) | `5,431` | `3.31` | **`66.8 us`** | `533.2 us` | **`99.65%`** | **`72.0%` / `87.5%`** | **`5.28`** | **`17.1%` / `20.0%`** | `4,570` |
-| **Native GTT `vk_nt8_s1`** (`339576289`) | **`220.5`** (`53.9–56.6`/slot, **`6.3×`**) | `5,400` | `3.19` | **`56.0 us`** | `485.1 us` | **`99.72%`** | **`56.3%` / `242.9%`** | **`5.44`** | **`8.0%` / `43.0%`** | `4,615` |
-| **Matched `--resident-budget-gib 7`** (`339576289`) | **`261.5`** | — | — | — | **`408.0 us`** | — | — | — | — | — |
-| **`cpu_spin`** (`0, 8, 0`) | `330.4` (`79.4–89.5`/slot) | — | — | — | — | `0%` | `170.4%` / `606.1%` | `4.30` | `1.0%` / `1.0%` | `12,321` |
+### `basalt serve` 4-Slot HTTP Progression (`4 × 512` tok, MTP ON, `--resident-budget-gib 7`, `--vram-reserve-mib 384`)
+| Stage / Mode | Agg `tok/s` | `vk_submits` | `avg_batch_k` | `avg_vk_submit_us` | `queue_delay_us` | `gpu_total_us` | `fence_wakeup_us` | `avg_wait_us` | `eff_gbps` | `%CPU` | Cores Free (`/6`) | `MaxRSS MiB` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unbatched `userptr` (`fe7f6e956`) | ~35 | ~18,941 | 1.00 | 2,700.0 | — | — | — | 76.5 | — | — | — | — |
+| Batched `userptr` (`cf82bd9e4`) | ~95 | 4,875 | 2.27 | 2,760.9 | — | — | — | 415.6 | — | 85.5% | 5.15 | — |
+| Native GTT `vk_nt8_s1` (`339576289`) | 220.5 | 5,400 | 3.19 | 56.0 | — | — | — | 485.1 | — | 56.3% | 5.44 | 4,615 |
+| `#1` `sclk=auto` (`800 MHz`, `ts=1`) | 246.5 | — | — | 65.6 | 69.2 | 473.6 | 103.8 | 646.0 | 11.6 | 81.0% | 5.19 | — |
+| `#1` `sclk=high` (`2799 MHz`, `ts=1`) | 279.2 | — | — | 60.5 | 50.1 | **190.3** (`2.49×`) | 42.9 | 282.7 | 30.0 | 89.8% | 5.10 | — |
+| `#2` Multi-token reuse (`ea8980d29`) | 255.3 | — | — | 62.3 | 58.8 | **119.9** (`p1 45.4 + p2 74.5`) | 43.0 | 221.0 | 22.2 | 90.7% | 5.09 | — |
+| `#3` Pass 2 3-row/sg (`6cf100c98`) | 273.7 | 3,811 | 1.56 | 86.4 | 54.5 | **77.9** (`p1 46.4 + p2 31.4`) | 40.5 | 172.3 | 35.5 | 93.1% | 5.07 | 4,415 |
+| `#4` Done-flag spin (`8de08c931`, `fence_spin=2`) | 281.6 | 3,811 | 1.56 | 61.6 | 60.9 | 79.4 | **-0.2** | 139.6 | 34.8 | 101.4% | 4.99 | 4,416 |
+| `#5` Native GTT I/O (`1be7cc128`, `min_pairs=1`) | **289.8** | 3,811 | 1.56 | **8.9** (`7.1×`) | 47.0 | 78.4 | **-0.6** | **124.2** | 35.2 | 100.6% | 4.99 | 4,386 |
+| `#6` `min_pairs=4` (`96a050616`) | **312.1** | **608** | 2.44 | 13.7 | 48.3 | 139.3 | **-0.9** | 186.1 | 31.1 | 109.3% | 4.91 | 4,378 |
+| `cpu no_spin=1` (`offload=0`) | **363.1** | 0 | — | — | — | — | — | — | — | 117.6% | 4.82 | 11,480 |
 
+- **`sclk=high` (`2799 MHz`) vs `auto` (`800 MHz`):** Locking `card2/device/power_dpm_force_performance_level=high` cuts `gpu_total_us` **`473.6 → 190.3 µs` (`2.49×`)**, `fence_wakeup_us` **`103.8 → 42.9 µs`**, and `avg_wait_us` **`646.0 → 282.7 µs`**.
 - **Exactness Check (`1-slot` HTML/CSS/JS, `temp=0`, `max_tokens=1536`, `--reproducible`):** `diff -u /tmp/out_vk_gtt.html /tmp/out_vk_uptr.html` → **`EXIT=0` (byte-identical)**.
+
+### Long-Run Distinct-Prompt Check (`4` distinct topics, `0%` prefix cache, `pp 1.5–1.8K`, `4 × 3,328` max out ≈ `13K` tok, `dpm=high`)
+| Mode | `agg_tps` | `wall_s` | `tg` total | `offload%` | `vk_submits` | `avg_batch_k` / `avg_nt` | `avg_vk_submit_us` / `qd` / `fw` | `eff_gbps` | `max_wait_ms` | `%CPU` (avg/pk) | Cores Free | `APU W` (avg/pk) | `dGPU W` | `MaxRSS MiB` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cpu no_spin=1` | **240.8** | 54.3s | 13,062 | 0% | 0 | — | — | — | — | 132.7 / 182.1% | 4.67 | 33.4 / 37.4 | 110.5 | 11,577 |
+| `vulkan min_pairs=1` | **206.1** (85.6%) | 62.1s | 12,801 | **99.76%** | **52,974** | 2.16 / 1.14 | **8.1** / 48.5 / **-0.7** | **40.86** | **0.584** | **101.9** / 379.8% | **4.98** | 35.3 / 41.5 | **96.9** | **4,403** |
+| `vulkan min_pairs=4` | 205.8 (85.4%) | 63.3s | 13,033 | 38.67% | 7,668 | **4.08** / 1.26 | 14.3 / 46.1 / **-0.6** | **41.19** | 0.854 | 126.2 / 371.3% | 4.74 | **33.9** / 41.6 | 98.2 | **4,469** |
+
+### Heavy Overflow Check (`--vram-reserve-mib 6144`, `hit ≈ 90–91%`, `4 × 512` tok)
+- `cpu no_spin=1`: **`182.6 tok/s`** (`wall 11.2s`, `hit 90.2%`, `CPU 138.1%`, `4.62/6` free, `APU 35.1W`, `MaxRSS 16,785 MiB`)
+- `vulkan min_pairs=1`: `170.0 tok/s` (`wall 12.0s`, `hit 91.4%`, **`offload_pct 29.5%`** because 7 GiB GTT complement only holds ~30% of misses, **`eff_gbps 38.90 GB/s`**, `qd 37.3 µs`, `CPU 145.3%`, `4.55/6` free, `APU 37.3W`, `MaxRSS 9,192 MiB`)
+- **Why CPU AVX-512 still leads in pure `tok/s` on Ryzen 5 8600G:** CPU and Radeon 760M share the same DDR5-5600 controller and 40W APU PPT envelope; even with `vkQueueSubmit` down to `8.1–8.9 µs` and `fence_wakeup ~0 µs`, the remaining `~37–49 µs` CP dispatch `queue_delay_us` puts Vulkan behind AVX-512 (0 µs dispatch latency). Vulkan's proven wins on this APU are **Hardware Isolation (`+0.31` CPU core free long-run)**, **`-7.0 GiB` MaxRSS**, and **`-13.6W` dGPU power**.
 - *Note on earlier pre-`fe7f6e956` `basalt serve` numbers (`221.4` HTML / `260–302` 4-slot):* Those runs occurred before `BASALT_VULKAN_OFFLOAD=1` was defined on `expert_source_complement.cpp`, so they had **`vk_dispatches == 0`**. The table above supersedes them with verified live offload.
 - *CLI `64K` long-context verified reference (`ExpertTier::ram_[l]`, `6c28bcdf0` / `324f20eb3` / `8d65e255e`):* `389.62` vs `431.94 tok/s` (**`90.2%`**), `vk_dispatches = 6,224–8,206`, `138.4%` CPU (`4.62 / 6` cores free).
 
@@ -127,6 +154,11 @@ Qualitative outcomes from experiments run during development; none of these ship
 | **Dual async queues** (gate-up ∥ down in flight simultaneously) | **L2 thrashing** | The two concurrent queues evict each other from the iGPU's L2; the serialized single-queue batch (one barrier, one submit — §3.3) wins |
 | **LDS-cached activations with extra barriers** | **Regression** | Barrier + LDS staging overhead exceeds the savings at `nt ≤ 8`; the simple 2-pass flow stays |
 | **3-pass INT8 pipeline** (`dotPacked4x8EXT` in Pass 2 via a `q8_0` requant epilogue in Pass 1) | **Pass 2 bandwidth wall** | Pass 2 becomes DDR5-read-bound; the requant complexity is not justified at the current read rate (§7 keeps coalesced-load bandwidth work as the lever) |
+| **Persistent doorbell kernel (`bufferDeviceAddress` + `clockARB` idle timeout)** | **GL2 coherency stall (`288.3 → 51.2 tok/s`)** | Bit-exact (`max_abs_diff=0.00000000`), clean exit/timeout (`db_timeouts=0`), and `108 µs` best-case ring round-trip — **but** Vulkan 1.3 on RADV `gfx1103` has no system-scope acquire load to invalidate GL2 across CPU→GPU during a running dispatch. Both `atomicLoad` and `atomicAdd(0)`, cached and uncached `HOST_COHERENT` ctrl buffers, and even `n_wg=1` (zero inter-WG barriers) stall in **`~12.6–13.3 ms` quanta** (`avg_db_wait=8.29 ms`, `iGPU 89.6%`, `APU 39.5W`). Diff archived at `/tmp/vk_doorbell_attempt.diff`; reverted cleanly. |
+| **Queue family 0 (GFX+compute) vs 1 (async compute)** | **Worse tail & delay** | On identical `4×512` trajectory: `queue_delay_us` rose **`47.9 → 58.8 µs`**, `max_wait_ms` jumped **`3.7×`** (`0.480 → 1.773 ms`) from desktop/display contention on the GFX ring. Keep async compute queue family 1. |
+| **`VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR`** | **Permission denied** | `vkCreateDevice` fails without `CAP_SYS_NICE` (`VK_ERROR_NOT_PERMITTED_KHR`), falling back to 100% CPU. |
+| **`vkGetFenceStatus` spin-poll (`fence_spin=1`)** | **Did not cut wakeup latency** | Spun 193 iters (+6.1% CPU) but `fence_wakeup_us` stayed at **`40.3 µs`** (vs `40.9 µs` blocking). Proved the ~40 µs is hardware/kernel syncobj fence signal latency after `BOTTOM_OF_PIPE`, which only `HOST_COHERENT` done-flag (`fence_spin=2`, `#4`) eliminated (`→ ~0 µs`). |
+| **`min_pairs=8` on `4×512` (`hit=98.8%`)** | **Stalled dGPU (`274.4 tok/s`)** | Large batches (`avg_batch_k=3.93`) pushed `avg_wait_us` to `256.9 µs`, dropping `dGPU%` to `71.8%` vs `min_pairs=4` (`312.1 tok/s`, `dGPU 83.8%`). |
 
 ---
 
