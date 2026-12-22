@@ -411,11 +411,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             // N=8 ring buffer: submit all eligible NVFP4 jobs concurrently, overlap CPU fallbacks,
             // then wait all in-flight slots before returning.
             int inflight_j[basalt::vk_bridge::VkBridge::kRingSlots];
+            int inflight_t[basalt::vk_bridge::VkBridge::kRingSlots];
             int n_inflight = 0;
             auto drain_all = [&]() {
                 for (int s = 0; s < n_inflight; ++s) {
                     const ExpertJobMulti& ajb = d.jobs_multi[(size_t) inflight_j[s]];
-                    if (vk_bridge.wait_expert_2pass_slot(s, (uint32_t) fmt.n_embd, ajb.out[0], derr)) {
+                    const int at = inflight_t[s];
+                    if (vk_bridge.wait_expert_2pass_slot(s, (uint32_t) fmt.n_embd, ajb.out[at], derr)) {
                         g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
                     } else {
                         g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -426,16 +428,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             };
             for (int j = 0; j < njobs; ++j) {
                 const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
-                if (jb.nt == 1 && jb.blob != nullptr && jb.nact[0] != nullptr && jb.out[0] != nullptr) {
-                    if (n_inflight == basalt::vk_bridge::VkBridge::kRingSlots) drain_all();
+                if (jb.nt >= 1 && jb.nt <= 8 && jb.blob != nullptr) {
                     const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
-                    if (vk_bridge.submit_expert_2pass_slot(n_inflight, jb.blob, fmt.bytes,
-                                                           (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
-                                                           (uint32_t) fmt.up_off, (uint32_t) fmt.down_off,
-                                                           tail_off, jb.nact[0], derr)) {
-                        inflight_j[n_inflight++] = j;
-                        continue;
+                    bool queued_all = true;
+                    for (int t = 0; t < jb.nt; ++t) {
+                        if (jb.nact[t] == nullptr || jb.out[t] == nullptr) { queued_all = false; break; }
+                        if (n_inflight == basalt::vk_bridge::VkBridge::kRingSlots) drain_all();
+                        if (vk_bridge.submit_expert_2pass_slot(n_inflight, jb.blob, fmt.bytes,
+                                                               (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
+                                                               (uint32_t) fmt.up_off, (uint32_t) fmt.down_off,
+                                                               tail_off, jb.nact[t], derr)) {
+                            inflight_j[n_inflight] = j;
+                            inflight_t[n_inflight] = t;
+                            ++n_inflight;
+                        } else {
+                            queued_all = false;
+                            break;
+                        }
                     }
+                    if (queued_all) continue;
                 }
                 g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
                 d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&jb), 1, !d.prompt);
