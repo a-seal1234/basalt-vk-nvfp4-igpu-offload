@@ -130,6 +130,11 @@ int get_vk_no_spin();
 void set_vk_max_nt(int max_nt);
 int get_vk_max_nt();
 
+void set_vk_ts_enabled(bool enabled);
+bool is_vk_ts_enabled();
+
+void note_vk_job_nt(int nt);
+
 // Unpack ggml block_q8_0 (34 bytes: fp16 d + int8 qs[32]) into aligned SOA (x_q, x_d).
 void unpack_q8_0_to_soa(const void* q8_0_ptr, size_t num_q8_blocks, int8_t* x_q_out, float* x_d_out);
 

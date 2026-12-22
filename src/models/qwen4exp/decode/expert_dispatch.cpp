@@ -427,7 +427,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if (jb.nact[t] == nullptr || jb.out[t] == nullptr) vk_ok = false;
                 if (vk_ok) {
                     if (npairs + jb.nt > kMaxPairs) vk_ok = false;   // cannot happen: pairs <= n <= kMaxWindowEntries
-                    else for (int t = 0; t < jb.nt; ++t) { pair_job[npairs] = j; pair_tok[npairs] = t; ++npairs; }
+                    else {
+                        basalt::vk_bridge::note_vk_job_nt(jb.nt);
+                        for (int t = 0; t < jb.nt; ++t) { pair_job[npairs] = j; pair_tok[npairs] = t; ++npairs; }
+                    }
                 }
                 if (!vk_ok && nfb < kMaxWindowEntries) fb_job[nfb++] = j;
             }

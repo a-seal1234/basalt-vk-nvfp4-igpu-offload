@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sys/stat.h>
 #include <thread>
@@ -56,6 +57,12 @@ std::vector<char> read_binary(const std::string& path) {
 
 bool is_aligned_4096(const void* p, size_t sz) {
     return (reinterpret_cast<uintptr_t>(p) % 4096u == 0u) && (sz > 0u) && (sz % 4096u == 0u);
+}
+
+int64_t now_mono_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
 }
 
 } // namespace
@@ -123,6 +130,63 @@ struct VkBridge::Impl {
     // One command buffer + fence for a whole layer's batched 2-pass dispatch (K jobs, ONE vkQueueSubmit).
     VkCommandBuffer batch_cmd = VK_NULL_HANDLE;
     VkFence batch_fence = VK_NULL_HANDLE;
+
+    // Calibrated GPU timestamps for the batched 2-pass path (optional; never fails init).
+    bool ts_ok = false;
+    double ts_period_ns = 0.0;
+    double ts_raw_period_ns = 0.0;
+    bool has_prev_cal = false;
+    uint32_t ts_bits = 0;
+    uint64_t ts_mask = 0;
+    PFN_vkGetCalibratedTimestampsKHR fn_get_cal_ts = nullptr;
+    uint64_t cal_dev_ticks = 0;
+    int64_t cal_host_ns = 0;
+    int64_t last_calib_ns = 0;
+    VkQueryPool ts_pool = VK_NULL_HANDLE;
+    int64_t t_submit_ret_ns = 0;
+    bool batch_ts_active = false;
+    uint64_t batch_bytes = 0;
+
+    int64_t dev_to_host_ns(uint64_t dev_ticks) const {
+        const uint64_t raw_diff = (dev_ticks - cal_dev_ticks) & ts_mask;
+        int64_t sdiff = 0;
+        if (ts_bits >= 64u) {
+            sdiff = static_cast<int64_t>(raw_diff);
+        } else {
+            const uint32_t shift = 64u - ts_bits;
+            sdiff = static_cast<int64_t>(raw_diff << shift) >> shift;
+        }
+        return cal_host_ns + static_cast<int64_t>(static_cast<double>(sdiff) * ts_period_ns);
+    }
+
+    void recalibrate() {
+        if (!ts_ok || !fn_get_cal_ts || device == VK_NULL_HANDLE) return;
+        VkCalibratedTimestampInfoKHR infos[2]{};
+        infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+        infos[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+        infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+        infos[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+        uint64_t ts[2] = {0, 0};
+        uint64_t max_dev = 0;
+        if (fn_get_cal_ts(device, 2, infos, ts, &max_dev) == VK_SUCCESS) {
+            const uint64_t new_dev = ts[0] & ts_mask;
+            const int64_t new_host = static_cast<int64_t>(ts[1]);
+            if (has_prev_cal) {
+                const int64_t dt_host = new_host - cal_host_ns;
+                const uint64_t dt_dev = (new_dev - cal_dev_ticks) & ts_mask;
+                if (dt_host >= 50000000LL && dt_dev > 0 && ts_raw_period_ns > 0.0) {
+                    const double measured = static_cast<double>(dt_host) / static_cast<double>(dt_dev);
+                    if (measured >= 0.95 * ts_raw_period_ns && measured <= 1.05 * ts_raw_period_ns) {
+                        ts_period_ns = measured;
+                    }
+                }
+            }
+            cal_dev_ticks = new_dev;
+            cal_host_ns = new_host;
+            last_calib_ns = new_host;
+            has_prev_cal = true;
+        }
+    }
 
     // Native GTT backing for the expert complement: ONE VkDeviceMemory, mapped once; the per-chunk layer
     // buffers bind over it (no HOST_POINTER imports, no per-submit amdgpu userptr page validation).
@@ -336,14 +400,34 @@ bool VkBridge::init(const std::string& spv_path, std::string& err) {
     f13.shaderIntegerDotProduct = VK_TRUE;
     f13.subgroupSizeControl = VK_TRUE;
 
-    const char* exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+    std::vector<const char*> exts;
+    exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    bool has_cal_khr = false;
+    bool has_cal_ext = false;
+    {
+        uint32_t dec = 0;
+        vkEnumerateDeviceExtensionProperties(impl_->phys, nullptr, &dec, nullptr);
+        std::vector<VkExtensionProperties> dexts(dec);
+        vkEnumerateDeviceExtensionProperties(impl_->phys, nullptr, &dec, dexts.data());
+        for (const auto& e : dexts) {
+            if (std::strcmp(e.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0)
+                has_cal_khr = true;
+            else if (std::strcmp(e.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0)
+                has_cal_ext = true;
+        }
+    }
+    const bool use_cal_khr = has_cal_khr;
+    const bool use_cal_ext = !has_cal_khr && has_cal_ext;
+    if (use_cal_khr) exts.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    else if (use_cal_ext) exts.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f13;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1;
-    dci.ppEnabledExtensionNames = exts;
+    dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    dci.ppEnabledExtensionNames = exts.data();
     if (vkCreateDevice(impl_->phys, &dci, nullptr, &impl_->device) != VK_SUCCESS) {
         err = "vkCreateDevice failed";
         shutdown();
@@ -358,6 +442,45 @@ bool VkBridge::init(const std::string& spv_path, std::string& err) {
         err = "vkGetMemoryHostPointerPropertiesEXT not found";
         shutdown();
         return false;
+    }
+
+    // Optional calibrated timestamps setup (never fail init if unsupported).
+    if ((use_cal_khr || use_cal_ext) && qfs[impl_->qf_idx].timestampValidBits > 0) {
+        VkPhysicalDeviceProperties pprops{};
+        vkGetPhysicalDeviceProperties(impl_->phys, &pprops);
+        const char* dom_fn_name = use_cal_khr ? "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"
+                                              : "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT";
+        const char* cal_fn_name = use_cal_khr ? "vkGetCalibratedTimestampsKHR"
+                                              : "vkGetCalibratedTimestampsEXT";
+        auto fn_doms = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
+            vkGetInstanceProcAddr(impl_->instance, dom_fn_name));
+        auto fn_cal = reinterpret_cast<PFN_vkGetCalibratedTimestampsKHR>(
+            vkGetDeviceProcAddr(impl_->device, cal_fn_name));
+        if (fn_doms && fn_cal && pprops.limits.timestampPeriod > 0.0f) {
+            uint32_t dcnt = 0;
+            if (fn_doms(impl_->phys, &dcnt, nullptr) == VK_SUCCESS && dcnt > 0) {
+                std::vector<VkTimeDomainKHR> doms(dcnt);
+                if (fn_doms(impl_->phys, &dcnt, doms.data()) == VK_SUCCESS) {
+                    bool has_dev = false;
+                    bool has_mono = false;
+                    for (uint32_t i = 0; i < dcnt; ++i) {
+                        if (doms[i] == VK_TIME_DOMAIN_DEVICE_KHR) has_dev = true;
+                        else if (doms[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) has_mono = true;
+                    }
+                    if (has_dev && has_mono) {
+                        impl_->ts_bits = qfs[impl_->qf_idx].timestampValidBits;
+                        impl_->ts_mask = (impl_->ts_bits >= 64u)
+                                             ? ~uint64_t{0}
+                                             : ((uint64_t{1} << impl_->ts_bits) - 1u);
+                        impl_->ts_raw_period_ns = static_cast<double>(pprops.limits.timestampPeriod);
+                        impl_->ts_period_ns = impl_->ts_raw_period_ns;
+                        impl_->fn_get_cal_ts = fn_cal;
+                        impl_->ts_ok = true;
+                        impl_->recalibrate();
+                    }
+                }
+            }
+        }
     }
 
     // Descriptor layout (5 SSBOs)
@@ -687,6 +810,7 @@ void VkBridge::shutdown() {
             if (s.fence != VK_NULL_HANDLE) vkDestroyFence(impl_->device, s.fence, nullptr);
         }
         if (impl_->batch_fence != VK_NULL_HANDLE) vkDestroyFence(impl_->device, impl_->batch_fence, nullptr);
+        if (impl_->ts_pool != VK_NULL_HANDLE) vkDestroyQueryPool(impl_->device, impl_->ts_pool, nullptr);
         if (impl_->dpool_ring != VK_NULL_HANDLE) vkDestroyDescriptorPool(impl_->device, impl_->dpool_ring, nullptr);
         for (auto& kv : impl_->zc_cache) impl_->destroy_buf(kv.second);
         impl_->zc_cache.clear();
@@ -730,6 +854,7 @@ namespace {
 std::atomic<bool> g_vk_offload_enabled{false};
 std::atomic<int> g_vk_no_spin{-1};
 std::atomic<int> g_vk_max_nt{8};
+std::atomic<bool> g_vk_ts_enabled{false};
 
 float fp16_to_fp32(uint16_t h) {
     uint32_t sign = static_cast<uint32_t>(h >> 15) & 1u;
@@ -1046,6 +1171,16 @@ bool VkBridge::init_2pass(const std::string& gate_up_spv, const std::string& dow
         vkAllocateCommandBuffers(impl_->device, &bcba, &impl_->batch_cmd);
         VkFenceCreateInfo bfci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         vkCreateFence(impl_->device, &bfci, nullptr, &impl_->batch_fence);
+        if (impl_->ts_ok) {
+            VkQueryPoolCreateInfo qpci{};
+            qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = 3;
+            if (vkCreateQueryPool(impl_->device, &qpci, nullptr, &impl_->ts_pool) != VK_SUCCESS) {
+                impl_->ts_pool = VK_NULL_HANDLE;
+                impl_->ts_ok = false;
+            }
+        }
     }
 
     impl_->ready_2pass = true;
@@ -1283,11 +1418,20 @@ struct SlotTiming {
     std::atomic<unsigned long long> wait_us{0};
     std::atomic<unsigned long long> copy_us{0};
     std::atomic<unsigned long long> max_wait_us{0};
-    std::atomic<unsigned long long> nt1_cnt{0};
-    std::atomic<unsigned long long> ntgt1_cnt{0};
-    std::atomic<unsigned long long> nt_sum{0};
+    std::atomic<unsigned long long> nt_hist[9]{};
+    std::atomic<unsigned long long> vk_jobs{0};
+    std::atomic<unsigned long long> dup_pairs{0};
     std::atomic<unsigned long long> batch_k_sum{0};
     std::atomic<unsigned long long> batch_cnt{0};
+    std::atomic<unsigned long long> ts_samples{0};
+    std::atomic<long long> ts_queue_delay_ns{0};
+    std::atomic<long long> ts_pass1_ns{0};
+    std::atomic<long long> ts_pass2_ns{0};
+    std::atomic<long long> ts_fence_wakeup_ns{0};
+    std::atomic<long long> ts_submit_to_wait_ns{0};
+    std::atomic<long long> ts_gpu_idle_before_wait_ns{0};
+    std::atomic<long long> ts_gpu_total_ns{0};
+    std::atomic<unsigned long long> ts_bytes{0};
 };
 SlotTiming g_slot_timing;
 } // namespace
@@ -1411,8 +1555,6 @@ bool VkBridge::submit_expert_2pass_slot(int slot,
     g_slot_timing.prep_us.fetch_add(static_cast<unsigned long long>(total_prep_us > 0 ? total_prep_us : 0), std::memory_order_relaxed);
     g_slot_timing.copy_us.fetch_add(static_cast<unsigned long long>(copy_us > 0 ? copy_us : 0), std::memory_order_relaxed);
     g_slot_timing.submit_us.fetch_add(static_cast<unsigned long long>(sub_us > 0 ? sub_us : 0), std::memory_order_relaxed);
-    g_slot_timing.nt1_cnt.fetch_add(1, std::memory_order_relaxed);
-    g_slot_timing.nt_sum.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1524,9 +1666,17 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
             std::chrono::duration_cast<std::chrono::microseconds>(tc1 - tc0).count());
     }
 
+    const bool do_ts = impl_->ts_ok && impl_->ts_pool != VK_NULL_HANDLE && is_vk_ts_enabled();
+    uint64_t total_bytes = 0;
+    for (int k = 0; k < n; ++k) total_bytes += static_cast<uint64_t>(jobs[k].expert_bytes);
+
     vkResetCommandBuffer(impl_->batch_cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
     vkBeginCommandBuffer(impl_->batch_cmd, &bi);
+    if (do_ts) {
+        vkCmdResetQueryPool(impl_->batch_cmd, impl_->ts_pool, 0, 3);
+        vkCmdWriteTimestamp(impl_->batch_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, impl_->ts_pool, 0);
+    }
     vkCmdBindPipeline(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_gu);
     for (int k = 0; k < n; ++k) {
         const BatchJob& b = jobs[k];
@@ -1535,6 +1685,9 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
         vkCmdBindDescriptorSets(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_gu, 0, 1, &s.ds_gu, 0, nullptr);
         vkCmdPushConstants(impl_->batch_cmd, impl_->pl_gu, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
         vkCmdDispatch(impl_->batch_cmd, (b.n_ff + 3u) / 4u, 1u, 1u);
+    }
+    if (do_ts) {
+        vkCmdWriteTimestamp(impl_->batch_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->ts_pool, 1);
     }
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
     vkCmdPipelineBarrier(impl_->batch_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1548,6 +1701,9 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
         vkCmdPushConstants(impl_->batch_cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
         vkCmdDispatch(impl_->batch_cmd, (b.n_embd + 3u) / 4u, 1u, 1u);
     }
+    if (do_ts) {
+        vkCmdWriteTimestamp(impl_->batch_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->ts_pool, 2);
+    }
     vkEndCommandBuffer(impl_->batch_cmd);
     const auto t_prep_end = std::chrono::steady_clock::now();
 
@@ -1555,11 +1711,16 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &impl_->batch_cmd, 0, nullptr};
     const auto t_sub0 = std::chrono::steady_clock::now();
     VkResult r_sub = vkQueueSubmit(impl_->queue, 1, &si, impl_->batch_fence);
+    const int64_t t_sub_ret = now_mono_ns();
     const auto t_sub1 = std::chrono::steady_clock::now();
     if (r_sub != VK_SUCCESS) {
+        impl_->batch_ts_active = false;
         err = "Batch submit failed";
         return false;
     }
+    impl_->t_submit_ret_ns = t_sub_ret;
+    impl_->batch_ts_active = do_ts;
+    impl_->batch_bytes = total_bytes;
     const auto total_prep_us =
         std::chrono::duration_cast<std::chrono::microseconds>(t_prep_end - t0).count() -
         static_cast<long long>(copy_acc);
@@ -1570,8 +1731,6 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     g_slot_timing.copy_us.fetch_add(copy_acc, std::memory_order_relaxed);
     g_slot_timing.submit_us.fetch_add(static_cast<unsigned long long>(sub_us > 0 ? sub_us : 0),
                                       std::memory_order_relaxed);
-    g_slot_timing.nt1_cnt.fetch_add(static_cast<unsigned long long>(n), std::memory_order_relaxed);
-    g_slot_timing.nt_sum.fetch_add(static_cast<unsigned long long>(n), std::memory_order_relaxed);
     g_slot_timing.batch_k_sum.fetch_add(static_cast<unsigned long long>(n), std::memory_order_relaxed);
     g_slot_timing.batch_cnt.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -1583,12 +1742,42 @@ bool VkBridge::wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_e
         err = "Invalid batch wait";
         return false;
     }
-    const auto tw0 = std::chrono::steady_clock::now();
+    const int64_t t_wait0_ns = now_mono_ns();
     if (vkWaitForFences(impl_->device, 1, &impl_->batch_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        impl_->batch_ts_active = false;
         err = "Batch wait failed";
         return false;
     }
-    const auto tw1 = std::chrono::steady_clock::now();
+    const int64_t t_wait1_ns = now_mono_ns();
+    if (impl_->batch_ts_active) {
+        impl_->batch_ts_active = false;
+        if ((t_wait1_ns - impl_->last_calib_ns) > 100000000LL) {
+            impl_->recalibrate();
+        }
+        uint64_t q[3] = {0, 0, 0};
+        if (vkGetQueryPoolResults(impl_->device, impl_->ts_pool, 0, 3, sizeof(q), q,
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const int64_t h0 = impl_->dev_to_host_ns(q[0] & impl_->ts_mask);
+            const int64_t h1 = impl_->dev_to_host_ns(q[1] & impl_->ts_mask);
+            const int64_t h2 = impl_->dev_to_host_ns(q[2] & impl_->ts_mask);
+            const int64_t qd = h0 - impl_->t_submit_ret_ns;
+            const int64_t p1 = h1 - h0;
+            const int64_t p2 = h2 - h1;
+            const int64_t fw = t_wait1_ns - std::max(h2, t_wait0_ns);
+            const int64_t s2w = t_wait0_ns - impl_->t_submit_ret_ns;
+            const int64_t idle = std::max<int64_t>(0, t_wait0_ns - h2);
+            const int64_t gtot = h2 - h0;
+            g_slot_timing.ts_queue_delay_ns.fetch_add(qd, std::memory_order_relaxed);
+            g_slot_timing.ts_pass1_ns.fetch_add(p1, std::memory_order_relaxed);
+            g_slot_timing.ts_pass2_ns.fetch_add(p2, std::memory_order_relaxed);
+            g_slot_timing.ts_fence_wakeup_ns.fetch_add(fw, std::memory_order_relaxed);
+            g_slot_timing.ts_submit_to_wait_ns.fetch_add(s2w, std::memory_order_relaxed);
+            g_slot_timing.ts_gpu_idle_before_wait_ns.fetch_add(idle, std::memory_order_relaxed);
+            g_slot_timing.ts_gpu_total_ns.fetch_add(gtot, std::memory_order_relaxed);
+            g_slot_timing.ts_bytes.fetch_add(impl_->batch_bytes, std::memory_order_relaxed);
+            g_slot_timing.ts_samples.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     unsigned long long copy_acc = 0;
     for (int k = 0; k < n; ++k) {
         if (outs[k] == nullptr) { err = "Batch wait: null output row"; return false; }
@@ -1599,7 +1788,7 @@ bool VkBridge::wait_expert_2pass_batch(int n, const BatchJob* jobs, uint32_t n_e
             std::chrono::duration_cast<std::chrono::microseconds>(tc1 - tc0).count());
     }
     const unsigned long long wait_us = static_cast<unsigned long long>(
-        std::chrono::duration_cast<std::chrono::microseconds>(tw1 - tw0).count());
+        std::max<int64_t>(0, (t_wait1_ns - t_wait0_ns) / 1000LL));
     g_slot_timing.waits.fetch_add(1, std::memory_order_relaxed);
     g_slot_timing.wait_us.fetch_add(wait_us, std::memory_order_relaxed);
     g_slot_timing.copy_us.fetch_add(copy_acc, std::memory_order_relaxed);
@@ -1617,6 +1806,19 @@ int get_vk_no_spin() { return g_vk_no_spin.load(std::memory_order_relaxed); }
 
 void set_vk_max_nt(int max_nt) { g_vk_max_nt.store(std::clamp(max_nt, 1, 8), std::memory_order_relaxed); }
 int get_vk_max_nt() { return g_vk_max_nt.load(std::memory_order_relaxed); }
+
+void set_vk_ts_enabled(bool enabled) { g_vk_ts_enabled.store(enabled, std::memory_order_relaxed); }
+bool is_vk_ts_enabled() { return g_vk_ts_enabled.load(std::memory_order_relaxed); }
+
+void note_vk_job_nt(int nt) {
+    if (nt < 1) return;
+    const int idx = std::min(nt, 8);
+    g_slot_timing.vk_jobs.fetch_add(1, std::memory_order_relaxed);
+    g_slot_timing.nt_hist[idx].fetch_add(1, std::memory_order_relaxed);
+    if (nt > 1) {
+        g_slot_timing.dup_pairs.fetch_add(static_cast<unsigned long long>(nt - 1), std::memory_order_relaxed);
+    }
+}
 
 extern "C" int basalt_get_vk_no_spin() {
     return g_vk_no_spin.load(std::memory_order_relaxed);
@@ -1637,14 +1839,33 @@ extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long lon
         const double avg_submit_us = (subs > 0) ? (double)g_slot_timing.submit_us.load(std::memory_order_relaxed) / subs : 0.0;
         const double avg_wait_us = (wts > 0) ? (double)g_slot_timing.wait_us.load(std::memory_order_relaxed) / wts : 0.0;
         const double avg_copy_us = (subs > 0) ? (double)g_slot_timing.copy_us.load(std::memory_order_relaxed) / subs : 0.0;
-        const double avg_nt = (subs > 0) ? (double)g_slot_timing.nt_sum.load(std::memory_order_relaxed) / subs : 0.0;
+        const unsigned long long vk_jobs = g_slot_timing.vk_jobs.load(std::memory_order_relaxed);
+        const unsigned long long dup_pairs = g_slot_timing.dup_pairs.load(std::memory_order_relaxed);
+        const unsigned long long pairs = vk_jobs + dup_pairs;
+        const unsigned long long nt1 = g_slot_timing.nt_hist[1].load(std::memory_order_relaxed);
+        const unsigned long long ntgt1 = (vk_jobs >= nt1) ? (vk_jobs - nt1) : 0;
+        const double avg_nt = (vk_jobs > 0) ? (double)pairs / (double)vk_jobs : 0.0;
+        const double dup_pct = (pairs > 0) ? 100.0 * (double)dup_pairs / (double)pairs : 0.0;
         const unsigned long long bcnt = g_slot_timing.batch_cnt.load(std::memory_order_relaxed);
         const double avg_batch_k = (bcnt > 0)
             ? (double)g_slot_timing.batch_k_sum.load(std::memory_order_relaxed) / (double)bcnt : 0.0;
         const double max_wait_ms = (double)g_slot_timing.max_wait_us.load(std::memory_order_relaxed) / 1000.0;
+        const unsigned long long ts_n = g_slot_timing.ts_samples.load(std::memory_order_relaxed);
+        const double ts_div = (ts_n > 0) ? ((double)ts_n * 1000.0) : 1.0;
+        const double qd_us = (ts_n > 0) ? (double)g_slot_timing.ts_queue_delay_ns.load(std::memory_order_relaxed) / ts_div : 0.0;
+        const double p1_us = (ts_n > 0) ? (double)g_slot_timing.ts_pass1_ns.load(std::memory_order_relaxed) / ts_div : 0.0;
+        const double p2_us = (ts_n > 0) ? (double)g_slot_timing.ts_pass2_ns.load(std::memory_order_relaxed) / ts_div : 0.0;
+        const double fw_us = (ts_n > 0) ? (double)g_slot_timing.ts_fence_wakeup_ns.load(std::memory_order_relaxed) / ts_div : 0.0;
+        const double s2w_us = (ts_n > 0) ? (double)g_slot_timing.ts_submit_to_wait_ns.load(std::memory_order_relaxed) / ts_div : 0.0;
+        const double idle_us = (ts_n > 0) ? (double)g_slot_timing.ts_gpu_idle_before_wait_ns.load(std::memory_order_relaxed) / ts_div : 0.0;
+        const long long gtot_ns = g_slot_timing.ts_gpu_total_ns.load(std::memory_order_relaxed);
+        const double gtot_us = (ts_n > 0) ? (double)gtot_ns / ts_div : 0.0;
+        const double eff_gbps = (gtot_ns > 0)
+            ? (double)g_slot_timing.ts_bytes.load(std::memory_order_relaxed) / (double)gtot_ns : 0.0;
         sf << "offload=" << (is_vk_offload_enabled() ? 1 : 0)
            << " max_nt=" << get_vk_max_nt()
            << " no_spin=" << get_vk_no_spin()
+           << " ts=" << (is_vk_ts_enabled() ? 1 : 0)
            << " vk_dispatches=" << vk_d
            << " cpu_fallbacks=" << cpu_f
            << " offload_pct=" << pct
@@ -1655,8 +1876,25 @@ extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long lon
            << " avg_wait_us=" << avg_wait_us
            << " avg_copy_us=" << avg_copy_us
            << " avg_nt=" << avg_nt
-           << " nt1=" << g_slot_timing.nt1_cnt.load(std::memory_order_relaxed)
-           << " ntgt1=" << g_slot_timing.ntgt1_cnt.load(std::memory_order_relaxed)
+           << " nt1=" << nt1
+           << " ntgt1=" << ntgt1
+           << " vk_jobs=" << vk_jobs
+           << " dup_pairs=" << dup_pairs
+           << " dup_pct=" << dup_pct
+           << " nt_hist=";
+        for (int i = 1; i <= 8; ++i) {
+            if (i > 1) sf << ",";
+            sf << i << ":" << g_slot_timing.nt_hist[i].load(std::memory_order_relaxed);
+        }
+        sf << " ts_samples=" << ts_n
+           << " queue_delay_us=" << qd_us
+           << " pass1_gpu_us=" << p1_us
+           << " pass2_gpu_us=" << p2_us
+           << " fence_wakeup_us=" << fw_us
+           << " submit_to_wait_us=" << s2w_us
+           << " gpu_idle_before_wait_us=" << idle_us
+           << " gpu_total_us=" << gtot_us
+           << " eff_gbps=" << eff_gbps
            << " max_wait_ms=" << max_wait_ms
            << "\n";
     }
@@ -1685,6 +1923,7 @@ struct ConfigWatcher {
                         if (k == "offload") set_vk_offload_enabled(val != 0);
                         else if (k == "no_spin") set_vk_no_spin(val);
                         else if (k == "max_nt") set_vk_max_nt(val);
+                        else if (k == "ts") set_vk_ts_enabled(val != 0);
                     }
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
