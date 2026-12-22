@@ -467,7 +467,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_arena_ = arena;
 #ifdef BASALT_VULKAN_OFFLOAD
     if (arena != nullptr && bytes > 0 && (reinterpret_cast<uintptr_t>(arena) % 4096u) == 0u) {
-        constexpr uint64_t kChunk = 2ull << 30; // 2 GiB (< 4 GiB maxStorageBufferRange)
+        constexpr uint64_t kChunk = 1ull << 30; // 1 GiB (< 4 GiB maxStorageBufferRange, avoids amdgpu import failure)
         int cidx = 0;
         for (uint64_t off = 0; off < bytes; off += kChunk, ++cidx) {
             uint64_t sz = std::min<uint64_t>(kChunk, bytes - off);

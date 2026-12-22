@@ -409,51 +409,59 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                (fmt.n_embd % 64) == 0 && (fmt.n_ff % 64) == 0);
         if (vk_2p_ok && is_nvfp4 && !d.prompt) {
             std::string derr;
-            // N=8 ring buffer: submit all eligible NVFP4 jobs concurrently, overlap CPU fallbacks,
-            // then wait all in-flight slots before returning.
-            int inflight_j[basalt::vk_bridge::VkBridge::kRingSlots];
-            int inflight_t[basalt::vk_bridge::VkBridge::kRingSlots];
-            int n_inflight = 0;
-            auto drain_all = [&]() {
-                for (int s = 0; s < n_inflight; ++s) {
-                    const ExpertJobMulti& ajb = d.jobs_multi[(size_t) inflight_j[s]];
-                    const int at = inflight_t[s];
-                    if (vk_bridge.wait_expert_2pass_slot(s, (uint32_t) fmt.n_embd, ajb.out[at], derr)) {
-                        g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                        d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&ajb), 1, !d.prompt);
-                    }
-                }
-                n_inflight = 0;
-            };
+            // Batched single submit: every eligible (job, token) pair of the layer is recorded into ONE
+            // command buffer (all Pass 1 dispatches -> one barrier -> all Pass 2 dispatches) and leaves with
+            // ONE vkQueueSubmit; pairs beyond kRingSlots run in further batches, each after the previous
+            // batch's fence wait (slots must not be rewritten while a batch is still executing).
+            using VkBatchJob = basalt::vk_bridge::VkBridge::BatchJob;
+            constexpr int kMaxPairs = kMaxWindowEntries;   // pairs <= distinct-expert entries <= n
+            int pair_job[kMaxPairs], pair_tok[kMaxPairs];
+            int npairs = 0;
+            int fb_job[kMaxWindowEntries];
+            int nfb = 0;
             const int vk_max_nt = basalt::vk_bridge::get_vk_max_nt();
             for (int j = 0; j < njobs; ++j) {
                 const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
-                if (jb.nt >= 1 && jb.nt <= vk_max_nt && jb.blob != nullptr) {
-                    const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
-                    bool queued_all = true;
-                    for (int t = 0; t < jb.nt; ++t) {
-                        if (jb.nact[t] == nullptr || jb.out[t] == nullptr) { queued_all = false; break; }
-                        if (n_inflight == basalt::vk_bridge::VkBridge::kRingSlots) drain_all();
-                        if (vk_bridge.submit_expert_2pass_slot(n_inflight, jb.blob, fmt.bytes,
-                                                               (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
-                                                               (uint32_t) fmt.up_off, (uint32_t) fmt.down_off,
-                                                               tail_off, jb.nact[t], derr)) {
-                            inflight_j[n_inflight] = j;
-                            inflight_t[n_inflight] = t;
-                            ++n_inflight;
-                        } else {
-                            queued_all = false;
-                            break;
-                        }
-                    }
-                    if (queued_all) continue;
+                bool vk_ok = jb.nt >= 1 && jb.nt <= vk_max_nt && jb.blob != nullptr;
+                for (int t = 0; vk_ok && t < jb.nt; ++t)
+                    if (jb.nact[t] == nullptr || jb.out[t] == nullptr) vk_ok = false;
+                if (vk_ok) {
+                    if (npairs + jb.nt > kMaxPairs) vk_ok = false;   // cannot happen: pairs <= n <= kMaxWindowEntries
+                    else for (int t = 0; t < jb.nt; ++t) { pair_job[npairs] = j; pair_tok[npairs] = t; ++npairs; }
                 }
-                g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&jb), 1, !d.prompt);
+                if (!vk_ok && nfb < kMaxWindowEntries) fb_job[nfb++] = j;
             }
-            drain_all();
+            const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
+            int i = 0;
+            while (i < npairs) {
+                const int n = std::min(basalt::vk_bridge::VkBridge::kRingSlots, npairs - i);
+                VkBatchJob bj[basalt::vk_bridge::VkBridge::kRingSlots];
+                float* outs[basalt::vk_bridge::VkBridge::kRingSlots];
+                for (int k = 0; k < n; ++k) {
+                    const ExpertJobMulti& jb = d.jobs_multi[(size_t) pair_job[i + k]];
+                    const int t = pair_tok[i + k];
+                    bj[k] = VkBatchJob{k, jb.blob, (size_t) fmt.bytes,
+                                       (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
+                                       (uint32_t) fmt.up_off, (uint32_t) fmt.down_off, tail_off, jb.nact[t]};
+                    outs[k] = jb.out[t];
+                }
+                if (vk_bridge.submit_expert_2pass_batch(n, bj, derr) &&
+                    vk_bridge.wait_expert_2pass_batch(n, bj, (uint32_t) fmt.n_embd, outs, derr)) {
+                    g_vk_dispatches.fetch_add((uint64_t) n, std::memory_order_relaxed);
+                } else {
+                    g_cpu_fallbacks.fetch_add((uint64_t) n, std::memory_order_relaxed);
+                    for (int k = 0; k < n; ++k) {
+                        ExpertJobMulti& fj = d.jobs_multi[(size_t) pair_job[i + k]];
+                        d.pool->run_split_multi_native(fmt, &fj, 1, !d.prompt);
+                    }
+                }
+                i += n;
+            }
+            for (int k = 0; k < nfb; ++k) {
+                g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&d.jobs_multi[(size_t) fb_job[k]]),
+                                               1, !d.prompt);
+            }
             basalt_vk_write_stats((unsigned long long) g_vk_dispatches.load(std::memory_order_relaxed),
                                   (unsigned long long) g_cpu_fallbacks.load(std::memory_order_relaxed));
             goto after_pool_run;
