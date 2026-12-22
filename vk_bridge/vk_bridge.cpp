@@ -101,6 +101,21 @@ struct VkBridge::Impl {
     std::unordered_map<uintptr_t, HostBuf> zc_cache;
     VkBuffer last_w_buf = VK_NULL_HANDLE;
 
+    struct Slot2P {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkDescriptorSet ds_gu = VK_NULL_HANDLE;
+        VkDescriptorSet ds_dn = VK_NULL_HANDLE;
+        HostBuf buf_off;
+        HostBuf buf_xq;
+        HostBuf buf_xd;
+        HostBuf buf_mid;
+        HostBuf buf_out;
+        VkBuffer last_w_buf = VK_NULL_HANDLE;
+    };
+    VkDescriptorPool dpool_ring = VK_NULL_HANDLE;
+    Slot2P ring[VkBridge::kRingSlots];
+
     std::vector<HostBuf> layers;
 
     bool import_host(void* ptr, size_t sz, HostBuf& out, bool owns_ptr, std::string& err) {
@@ -533,6 +548,15 @@ void VkBridge::shutdown() {
     if (!impl_) return;
     if (impl_->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(impl_->device);
+        for (auto& s : impl_->ring) {
+            impl_->destroy_buf(s.buf_off);
+            impl_->destroy_buf(s.buf_xq);
+            impl_->destroy_buf(s.buf_xd);
+            impl_->destroy_buf(s.buf_mid);
+            impl_->destroy_buf(s.buf_out);
+            if (s.fence != VK_NULL_HANDLE) vkDestroyFence(impl_->device, s.fence, nullptr);
+        }
+        if (impl_->dpool_ring != VK_NULL_HANDLE) vkDestroyDescriptorPool(impl_->device, impl_->dpool_ring, nullptr);
         for (auto& kv : impl_->zc_cache) impl_->destroy_buf(kv.second);
         impl_->zc_cache.clear();
         for (auto& lb : impl_->layers) impl_->destroy_buf(lb);
@@ -707,6 +731,55 @@ bool VkBridge::init_2pass(const std::string& gate_up_spv, const std::string& dow
         }
     }
 
+    // Allocate N=8 ring slots (each with own cmd, fence, descriptor sets, and I/O buffers)
+    VkDescriptorPoolSize rpsz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9u * VkBridge::kRingSlots};
+    VkDescriptorPoolCreateInfo rdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
+                                     2u * VkBridge::kRingSlots, 1, &rpsz};
+    vkCreateDescriptorPool(impl_->device, &rdpci, nullptr, &impl_->dpool_ring);
+    for (int k = 0; k < VkBridge::kRingSlots; ++k) {
+        auto& s = impl_->ring[k];
+        if (!impl_->alloc_io_buf(64 * sizeof(uint32_t), s.buf_off, err) ||
+            !impl_->alloc_io_buf(16384 * sizeof(int8_t), s.buf_xq, err) ||
+            !impl_->alloc_io_buf(1024 * sizeof(float), s.buf_xd, err) ||
+            !impl_->alloc_io_buf(16384 * sizeof(float), s.buf_mid, err) ||
+            !impl_->alloc_io_buf(16384 * sizeof(float), s.buf_out, err)) {
+            return false;
+        }
+        VkCommandBufferAllocateInfo rcba{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
+                                         impl_->cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vkAllocateCommandBuffers(impl_->device, &rcba, &s.cmd);
+        VkFenceCreateInfo rfci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        vkCreateFence(impl_->device, &rfci, nullptr, &s.fence);
+        VkDescriptorSetLayout rdsls[2] = {impl_->dsl_gu, impl_->dsl_dn};
+        VkDescriptorSet rdss[2]{};
+        VkDescriptorSetAllocateInfo rdsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+                                          impl_->dpool_ring, 2, rdsls};
+        vkAllocateDescriptorSets(impl_->device, &rdsai, rdss);
+        s.ds_gu = rdss[0];
+        s.ds_dn = rdss[1];
+        VkDescriptorBufferInfo rdi1[5] = {
+            {impl_->buf_w_2p.buffer, 0, impl_->buf_w_2p.size},
+            {s.buf_off.buffer, 0, s.buf_off.size},
+            {s.buf_xq.buffer, 0, s.buf_xq.size},
+            {s.buf_xd.buffer, 0, s.buf_xd.size},
+            {s.buf_mid.buffer, 0, s.buf_mid.size},
+        };
+        VkDescriptorBufferInfo rdi2[4] = {
+            {impl_->buf_w_2p.buffer, 0, impl_->buf_w_2p.size},
+            {s.buf_off.buffer, 0, s.buf_off.size},
+            {s.buf_mid.buffer, 0, s.buf_mid.size},
+            {s.buf_out.buffer, 0, s.buf_out.size},
+        };
+        VkWriteDescriptorSet rws[9]{};
+        for (int i = 0; i < 5; ++i)
+            rws[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.ds_gu, (uint32_t) i, 0, 1,
+                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rdi1[i], nullptr};
+        for (int i = 0; i < 4; ++i)
+            rws[5 + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.ds_dn, (uint32_t) i, 0, 1,
+                          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rdi2[i], nullptr};
+        vkUpdateDescriptorSets(impl_->device, 9, rws, 0, nullptr);
+    }
+
     impl_->ready_2pass = true;
     return true;
 }
@@ -750,7 +823,8 @@ bool VkBridge::dispatch_expert_2pass(const void* expert_blob,
         }
     }
     if (!found_layer) {
-        std::memcpy(impl_->buf_w_2p.ptr, expert_blob, expert_bytes);
+        err = "Layer not registered for zero-copy ring submit";
+        return false;
     }
 
     if (w_buf != impl_->last_w_buf) {
@@ -841,7 +915,8 @@ bool VkBridge::submit_expert_2pass_async(const void* expert_blob,
         }
     }
     if (!found_layer) {
-        std::memcpy(impl_->buf_w_2p.ptr, expert_blob, expert_bytes);
+        err = "Layer not registered for zero-copy ring submit";
+        return false;
     }
 
     if (w_buf != impl_->last_w_buf) {
@@ -900,6 +975,114 @@ bool VkBridge::wait_expert_2pass(uint32_t n_embd, float* out_y, std::string& err
         return false;
     }
     std::memcpy(out_y, impl_->buf_out.ptr, static_cast<size_t>(n_embd) * sizeof(float));
+    return true;
+}
+
+bool VkBridge::submit_expert_2pass_slot(int slot,
+                                        const void* expert_blob,
+                                        size_t expert_bytes,
+                                        uint32_t n_embd,
+                                        uint32_t n_ff,
+                                        uint32_t up_off_bytes,
+                                        uint32_t down_off_bytes,
+                                        uint32_t tail_off_bytes,
+                                        const void* q8_0_act,
+                                        std::string& err) {
+    if (!impl_ || !impl_->ready_2pass || slot < 0 || slot >= kRingSlots) {
+        err = "Invalid ring slot or 2-pass pipeline not ready";
+        return false;
+    }
+    if (expert_bytes > impl_->buf_w_2p.size || n_embd % 64u != 0u || n_ff % 64u != 0u) {
+        err = "Invalid expert geometry for ring submit";
+        return false;
+    }
+    auto& s = impl_->ring[slot];
+    const uint32_t nb_embd = n_embd / 64u;
+    const uint32_t nb_ff   = n_ff / 64u;
+
+    VkBuffer w_buf = impl_->buf_w_2p.buffer;
+    VkDeviceSize w_sz = impl_->buf_w_2p.size;
+    uint32_t off_in_buf = 0u;
+    bool found_layer = false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(expert_blob);
+    for (const auto& lb : impl_->layers) {
+        if (lb.buffer == VK_NULL_HANDLE || !lb.ptr) continue;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(lb.ptr);
+        if (addr >= base && (addr - base + expert_bytes) <= lb.size) {
+            const uint32_t off = static_cast<uint32_t>(addr - base);
+            if ((off & 3u) == 0u) {
+                w_buf = lb.buffer;
+                w_sz = lb.size;
+                off_in_buf = off;
+                found_layer = true;
+                break;
+            }
+        }
+    }
+    if (!found_layer) {
+        err = "Layer not registered for zero-copy ring submit";
+        return false;
+    }
+    if (w_buf != s.last_w_buf) {
+        VkDescriptorBufferInfo dbi_w{w_buf, 0, w_sz};
+        VkWriteDescriptorSet uw[2]{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.ds_gu, 0, 0, 1,
+             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi_w, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.ds_dn, 0, 0, 1,
+             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi_w, nullptr},
+        };
+        vkUpdateDescriptorSets(impl_->device, 2, uw, 0, nullptr);
+        s.last_w_buf = w_buf;
+    }
+
+    static_cast<uint32_t*>(s.buf_off.ptr)[0] = off_in_buf;
+    unpack_q8_0_to_soa(q8_0_act, nb_embd * 2u,
+                       static_cast<int8_t*>(s.buf_xq.ptr),
+                       static_cast<float*>(s.buf_xd.ptr));
+
+    struct PC1 { uint32_t n_ff, nb_embd, num_active, up_off_u32, tail_off_u32, _pad; };
+    struct PC2 { uint32_t n_embd, nb_ff, num_active, down_off_u32, tail_off_u32, n_ff; };
+    PC1 pc1{n_ff, nb_embd, 1u, up_off_bytes / 4u, tail_off_bytes / 4u, 0u};
+    PC2 pc2{n_embd, nb_ff, 1u, down_off_bytes / 4u, tail_off_bytes / 4u, n_ff};
+
+    vkResetCommandBuffer(s.cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+    vkBeginCommandBuffer(s.cmd, &bi);
+    vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_gu);
+    vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_gu, 0, 1, &s.ds_gu, 0, nullptr);
+    vkCmdPushConstants(s.cmd, impl_->pl_gu, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+    vkCmdDispatch(s.cmd, (n_ff + 3u) / 4u, 1u, 1u);
+
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+    vkCmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+
+    vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_dn);
+    vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &s.ds_dn, 0, nullptr);
+    vkCmdPushConstants(s.cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
+    vkCmdDispatch(s.cmd, (n_embd + 3u) / 4u, 1u, 1u);
+    vkEndCommandBuffer(s.cmd);
+
+    vkResetFences(impl_->device, 1, &s.fence);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &s.cmd, 0, nullptr};
+    if (vkQueueSubmit(impl_->queue, 1, &si, s.fence) != VK_SUCCESS) {
+        err = "Ring slot submit failed";
+        return false;
+    }
+    return true;
+}
+
+bool VkBridge::wait_expert_2pass_slot(int slot, uint32_t n_embd, float* out_y, std::string& err) {
+    if (!impl_ || !impl_->ready_2pass || slot < 0 || slot >= kRingSlots) {
+        err = "Invalid ring slot or 2-pass pipeline not ready";
+        return false;
+    }
+    auto& s = impl_->ring[slot];
+    if (vkWaitForFences(impl_->device, 1, &s.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        err = "Ring slot wait failed";
+        return false;
+    }
+    std::memcpy(out_y, s.buf_out.ptr, static_cast<size_t>(n_embd) * sizeof(float));
     return true;
 }
 

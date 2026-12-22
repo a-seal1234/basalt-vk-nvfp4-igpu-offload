@@ -408,48 +408,39 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                (fmt.n_embd % 64) == 0 && (fmt.n_ff % 64) == 0);
         if (vk_2p_ok && is_nvfp4 && !d.prompt) {
             std::string derr;
-            bool all_ok = true;
-            // Async missed-first: submit first eligible NVFP4 job immediately, overlap any CPU fallbacks
-            // before calling wait_expert_2pass.
-            int async_j = -1;
+            // N=8 ring buffer: submit all eligible NVFP4 jobs concurrently, overlap CPU fallbacks,
+            // then wait all in-flight slots before returning.
+            int inflight_j[basalt::vk_bridge::VkBridge::kRingSlots];
+            int n_inflight = 0;
+            auto drain_all = [&]() {
+                for (int s = 0; s < n_inflight; ++s) {
+                    const ExpertJobMulti& ajb = d.jobs_multi[(size_t) inflight_j[s]];
+                    if (vk_bridge.wait_expert_2pass_slot(s, (uint32_t) fmt.n_embd, ajb.out[0], derr)) {
+                        g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                        d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&ajb), 1, !d.prompt);
+                    }
+                }
+                n_inflight = 0;
+            };
             for (int j = 0; j < njobs; ++j) {
                 const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
                 if (jb.nt == 1 && jb.blob != nullptr && jb.nact[0] != nullptr && jb.out[0] != nullptr) {
+                    if (n_inflight == basalt::vk_bridge::VkBridge::kRingSlots) drain_all();
                     const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
-                    if (async_j >= 0) {
-                        const ExpertJobMulti& ajb = d.jobs_multi[(size_t) async_j];
-                        if (vk_bridge.wait_expert_2pass((uint32_t) fmt.n_embd, ajb.out[0], derr)) {
-                            g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
-                        } else {
-                            all_ok = false;
-                            g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                            d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&ajb), 1, !d.prompt);
-                        }
-                        async_j = -1;
-                    }
-                    if (vk_bridge.submit_expert_2pass_async(jb.blob, fmt.bytes,
+                    if (vk_bridge.submit_expert_2pass_slot(n_inflight, jb.blob, fmt.bytes,
                                                            (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
                                                            (uint32_t) fmt.up_off, (uint32_t) fmt.down_off,
                                                            tail_off, jb.nact[0], derr)) {
-                        async_j = j;
+                        inflight_j[n_inflight++] = j;
                         continue;
                     }
                 }
-                all_ok = false;
                 g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
                 d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&jb), 1, !d.prompt);
             }
-            if (async_j >= 0) {
-                const ExpertJobMulti& ajb = d.jobs_multi[(size_t) async_j];
-                if (vk_bridge.wait_expert_2pass((uint32_t) fmt.n_embd, ajb.out[0], derr)) {
-                    g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    all_ok = false;
-                    g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                    d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&ajb), 1, !d.prompt);
-                }
-            }
-            (void) all_ok;
+            drain_all();
             goto after_pool_run;
         }
         g_cpu_fallbacks.fetch_add((uint64_t) njobs, std::memory_order_relaxed);
