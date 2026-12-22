@@ -214,15 +214,26 @@ void ExpertPool::worker(int id) {
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            basalt::platform::cpu_relax();
-            if ((++spins & 63u) != 0) continue;
-            const auto now = std::chrono::steady_clock::now();
-            if (now - parked_at < spin_before_sleep_) {
-                if (now >= yield_at) {
-                    std::this_thread::yield();
-                    yield_at = now + kYieldEvery;
+            static const int g_vk_spin_us = [] {
+                const char* s = std::getenv("BASALT_VK_NO_SPIN");
+                if (!s) return -1;
+                int v = std::atoi(s);
+                return (v <= 0) ? 0 : v; // "1" -> 1 us, "50" -> 50 us, "0" -> immediate sleep
+            }();
+            if (g_vk_spin_us != 0) {
+                const auto limit = (g_vk_spin_us > 0)
+                                       ? std::chrono::microseconds(g_vk_spin_us)
+                                       : spin_before_sleep_;
+                basalt::platform::cpu_relax();
+                if ((++spins & 63u) != 0) continue;
+                const auto now = std::chrono::steady_clock::now();
+                if (now - parked_at < limit) {
+                    if (now >= yield_at) {
+                        std::this_thread::yield();
+                        yield_at = now + kYieldEvery;
+                    }
+                    continue;
                 }
-                continue;
             }
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);

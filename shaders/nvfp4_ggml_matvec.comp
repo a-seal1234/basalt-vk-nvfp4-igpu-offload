@@ -1,0 +1,170 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Wave32 enforced on host pipeline creation (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint num_blocks;     // K / 64 (each block_nvfp4 = 64 weights = 36 bytes)
+    uint num_active;     // number of missed experts batched in this dispatch
+    uint layer_stride_u8;// byte stride between experts in this layer buffer (0 if using expert_offsets)
+} pc;
+
+// Per-layer host expert pool imported via VK_EXT_external_memory_host.
+// Read as uint32 words; block_nvfp4 is 36 bytes = 9 uint32 words:
+//   word 0: uint8 d[4] (UE4M3 sub-block scales)
+//   words 1..8: uint8 qs[32] (64 E2M1 nibbles in ggml interleaved order)
+layout(std430, binding = 0) readonly buffer WeightBuf {
+    uint w_u32[];
+};
+
+// Per-active-expert byte offset into WeightBuf (supports ram_compact_ layouts)
+layout(std430, binding = 1) readonly buffer ExpertOffBuf {
+    uint expert_byte_off[];
+};
+
+// Quantized Q8_0 activations unpacked by host into aligned SOA for fast coalesced loads:
+//   x_q: num_blocks * 64 int8 values = num_blocks * 16 uint32 words
+//   x_d: num_blocks * 2 float scales (from fp16 block_q8_0.d)
+layout(std430, binding = 2) readonly buffer ActQBuf {
+    uint x_q[];
+};
+
+layout(std430, binding = 3) readonly buffer ActDBuf {
+    float x_d[];
+};
+
+// Output: num_active * M floats
+layout(std430, binding = 4) writeonly buffer OutBuf {
+    float out_y[];
+};
+
+// Exact E2M1 magnitudes * 2 = {0, 1, 2, 3, 4, 6, 8, 12} packed in 8 nibbles
+const uint E2M1_MAG2_LUT = 0xC8643210u;
+
+int decode_e2m1_x2(uint nibble) {
+    uint mag = (E2M1_MAG2_LUT >> ((nibble & 7u) * 4u)) & 0xFu;
+    int v = int(mag);
+    return ((nibble & 8u) != 0u) ? -v : v;
+}
+
+// Pack 4 E2M1 nibbles (bytes 0..3) into one signed int8x4 word
+int unpack_4_e2m1(uint n0, uint n1, uint n2, uint n3) {
+    int w0 = decode_e2m1_x2(n0);
+    int w1 = decode_e2m1_x2(n1);
+    int w2 = decode_e2m1_x2(n2);
+    int w3 = decode_e2m1_x2(n3);
+    return (w0 & 0xFF) | ((w1 & 0xFF) << 8) | ((w2 & 0xFF) << 16) | ((w3 & 0xFF) << 24);
+}
+
+// Exact UE4M3 scale matching basalt's kLut in src/kernels/cpu/nvfp4_avx512.cpp:
+//   x == 0 || x == 0x7F -> 0.0f
+//   e == 0 -> m / 1024.0f
+//   else   -> uintBitsToFloat(((e + 119) << 23) | (m << 20))  (already folds 0.5x!)
+float decode_ue4m3_basalt(uint x) {
+    x &= 0x7Fu;
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    uint e = x >> 3;
+    uint m = x & 7u;
+    if (e == 0u) return float(m) * (1.0 / 1024.0);
+    return uintBitsToFloat(((e + 119u) << 23) | (m << 20));
+}
+
+// Compute dot of 4 consecutive bytes (low nibbles or high nibbles of a uint32 qs word)
+int dot_nibble_word(uint qs_word, uint x_word, bool high) {
+    uint shift = high ? 4u : 0u;
+    uint b0 = (qs_word >> (0u + shift)) & 0xFu;
+    uint b1 = (qs_word >> (8u + shift)) & 0xFu;
+    uint b2 = (qs_word >> (16u + shift)) & 0xFu;
+    uint b3 = (qs_word >> (24u + shift)) & 0xFu;
+    return dotPacked4x8EXT(unpack_4_e2m1(b0, b1, b2, b3), int(x_word));
+}
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= pc.num_active) return;
+
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+
+    // Base word offset in WeightBuf (all block_nvfp4 starts are 4-byte aligned)
+    uint exp_base_word = (expert_byte_off[slot] >> 2);
+    uint row_stride_words = pc.num_blocks * 9u; // 36 bytes / 4 = 9 uint32 words per block
+    uint row_base_word = exp_base_word + row * row_stride_words;
+
+    float acc = 0.0;
+
+    for (uint ib = lane; ib < pc.num_blocks; ib += sg_size) {
+        uint b_word = row_base_word + ib * 9u;
+
+        // Word 0: d[0..3]
+        uint d_word = w_u32[b_word];
+        float s0 = decode_ue4m3_basalt(d_word & 0xFFu);
+        float s1 = decode_ue4m3_basalt((d_word >> 8) & 0xFFu);
+        float s2 = decode_ue4m3_basalt((d_word >> 16) & 0xFFu);
+        float s3 = decode_ue4m3_basalt((d_word >> 24) & 0xFFu);
+
+        // Words 1..8: qs[0..31]
+        // ggml nibble layout for 64 weights (matching nvfp4_avx512.cpp unpacklo_epi64/unpackhi_epi64):
+        //   weights [0..7]   = lo(qs[0..7])    -> words 1,2 lo
+        //   weights [8..15]  = hi(qs[0..7])    -> words 1,2 hi
+        //   weights [16..23] = lo(qs[8..15])   -> words 3,4 lo
+        //   weights [24..31] = hi(qs[8..15])   -> words 3,4 hi
+        //   weights [32..39] = lo(qs[16..23])  -> words 5,6 lo
+        //   weights [40..47] = hi(qs[16..23])  -> words 5,6 hi
+        //   weights [48..55] = lo(qs[24..31])  -> words 7,8 lo
+        //   weights [56..63] = hi(qs[24..31])  -> words 7,8 hi
+        uint q0 = w_u32[b_word + 1u];
+        uint q1 = w_u32[b_word + 2u];
+        uint q2 = w_u32[b_word + 3u];
+        uint q3 = w_u32[b_word + 4u];
+        uint q4 = w_u32[b_word + 5u];
+        uint q5 = w_u32[b_word + 6u];
+        uint q6 = w_u32[b_word + 7u];
+        uint q7 = w_u32[b_word + 8u];
+
+        uint x_base = ib * 16u;
+        float xd0 = x_d[ib * 2u];
+        float xd1 = x_d[ib * 2u + 1u];
+
+        // Sub-block 0 (weights 0..15, scale s0 * xd0)
+        int d0 = dot_nibble_word(q0, x_q[x_base + 0u], false)
+               + dot_nibble_word(q1, x_q[x_base + 1u], false)
+               + dot_nibble_word(q0, x_q[x_base + 2u], true)
+               + dot_nibble_word(q1, x_q[x_base + 3u], true);
+
+        // Sub-block 1 (weights 16..31, scale s1 * xd0)
+        int d1 = dot_nibble_word(q2, x_q[x_base + 4u], false)
+               + dot_nibble_word(q3, x_q[x_base + 5u], false)
+               + dot_nibble_word(q2, x_q[x_base + 6u], true)
+               + dot_nibble_word(q3, x_q[x_base + 7u], true);
+
+        // Sub-block 2 (weights 32..47, scale s2 * xd1)
+        int d2 = dot_nibble_word(q4, x_q[x_base + 8u], false)
+               + dot_nibble_word(q5, x_q[x_base + 9u], false)
+               + dot_nibble_word(q4, x_q[x_base + 10u], true)
+               + dot_nibble_word(q5, x_q[x_base + 11u], true);
+
+        // Sub-block 3 (weights 48..63, scale s3 * xd1)
+        int d3 = dot_nibble_word(q6, x_q[x_base + 12u], false)
+               + dot_nibble_word(q7, x_q[x_base + 13u], false)
+               + dot_nibble_word(q6, x_q[x_base + 14u], true)
+               + dot_nibble_word(q7, x_q[x_base + 15u], true);
+
+        acc += float(d0) * (s0 * xd0)
+             + float(d1) * (s1 * xd0)
+             + float(d2) * (s2 * xd1)
+             + float(d3) * (s3 * xd1);
+    }
+
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        out_y[slot * pc.M + row] = sum;
+    }
+}

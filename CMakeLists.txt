@@ -35,6 +35,33 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
+option(BASALT_VULKAN_OFFLOAD "Build optional Vulkan iGPU NVFP4 offload bridge (vk_bridge/ + shaders/)" OFF)
+if(BASALT_VULKAN_OFFLOAD)
+  find_package(Vulkan REQUIRED)
+  find_program(BASALT_GLSLC glslc)
+  find_program(BASALT_GLSLANG glslangValidator)
+  set(_vk_spv "${CMAKE_BINARY_DIR}/shaders/nvfp4_ggml_matvec.spv")
+  file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
+  if(BASALT_GLSLC)
+    add_custom_command(OUTPUT "${_vk_spv}"
+      COMMAND "${BASALT_GLSLC}" --target-env=vulkan1.3 --target-spv=spv1.6 -O -o "${_vk_spv}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
+      COMMENT "Compiling nvfp4_ggml_matvec.comp with glslc")
+  elseif(BASALT_GLSLANG)
+    add_custom_command(OUTPUT "${_vk_spv}"
+      COMMAND "${BASALT_GLSLANG}" -V --target-env vulkan1.3 --target-env spirv1.6 -o "${_vk_spv}" "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
+      DEPENDS "${CMAKE_SOURCE_DIR}/shaders/nvfp4_ggml_matvec.comp"
+      COMMENT "Compiling nvfp4_ggml_matvec.comp with glslangValidator")
+  else()
+    message(FATAL_ERROR "BASALT_VULKAN_OFFLOAD requires glslc or glslangValidator")
+  endif()
+  add_custom_target(basalt_vk_shaders DEPENDS "${_vk_spv}")
+  add_library(basalt_vk_bridge STATIC vk_bridge/vk_bridge.cpp)
+  add_dependencies(basalt_vk_bridge basalt_vk_shaders)
+  target_include_directories(basalt_vk_bridge PUBLIC "${CMAKE_SOURCE_DIR}" ${Vulkan_INCLUDE_DIRS})
+  target_link_libraries(basalt_vk_bridge PUBLIC Vulkan::Vulkan)
+  target_compile_definitions(basalt_vk_bridge PUBLIC BASALT_VULKAN_OFFLOAD=1 BASALT_VK_SPV_PATH="${_vk_spv}")
+endif()
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)

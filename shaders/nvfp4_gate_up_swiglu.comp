@@ -1,0 +1,146 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Pass 1: gate/up NVFP4 matvec + SwiGLU + float intermediate output (Wave32 locked on host)
+// Each workgroup has 4 subgroups of 32 lanes (local_size_x = 128).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_ff;            // rows in gate and up
+    uint num_blocks_embd; // n_embd / 64 (each block_nvfp4 = 36 bytes = 9 uint32 words)
+    uint num_active;      // missed experts batched in this submit
+    uint up_off_u32;      // word offset from expert base to up matrix
+    uint tail_off_u32;    // word offset from expert base to FP32 {s_gate, s_up, s_down, 0}
+    uint _pad0;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightBuf {
+    uint w_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer ExpertOffBuf {
+    uint expert_byte_off[];
+};
+
+layout(std430, binding = 2) readonly buffer ActQBuf {
+    uint x_q[];
+};
+
+layout(std430, binding = 3) readonly buffer ActDBuf {
+    float x_d[];
+};
+
+// Intermediate float output after SwiGLU: num_active * n_ff
+layout(std430, binding = 4) writeonly buffer MidFBuf {
+    float mid_f[];
+};
+
+const uint E2M1_MAG2_LUT = 0xC8643210u;
+
+int decode_e2m1_x2(uint nibble) {
+    uint mag = (E2M1_MAG2_LUT >> ((nibble & 7u) * 4u)) & 0xFu;
+    int v = int(mag);
+    return ((nibble & 8u) != 0u) ? -v : v;
+}
+
+int unpack_4_e2m1(uint n0, uint n1, uint n2, uint n3) {
+    int w0 = decode_e2m1_x2(n0);
+    int w1 = decode_e2m1_x2(n1);
+    int w2 = decode_e2m1_x2(n2);
+    int w3 = decode_e2m1_x2(n3);
+    return (w0 & 0xFF) | ((w1 & 0xFF) << 8) | ((w2 & 0xFF) << 16) | ((w3 & 0xFF) << 24);
+}
+
+float decode_ue4m3_basalt(uint x) {
+    x &= 0x7Fu;
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    uint e = x >> 3;
+    uint m = x & 7u;
+    if (e == 0u) return float(m) * (1.0 / 1024.0);
+    return uintBitsToFloat(((e + 119u) << 23) | (m << 20));
+}
+
+int dot_nibble_word(uint qs_word, uint x_word, bool high) {
+    uint shift = high ? 4u : 0u;
+    uint b0 = (qs_word >> (0u + shift)) & 0xFu;
+    uint b1 = (qs_word >> (8u + shift)) & 0xFu;
+    uint b2 = (qs_word >> (16u + shift)) & 0xFu;
+    uint b3 = (qs_word >> (24u + shift)) & 0xFu;
+    return dotPacked4x8EXT(unpack_4_e2m1(b0, b1, b2, b3), int(x_word));
+}
+
+float dot_block_nvfp4(uint b_word, uint ib) {
+    uint d_word = w_u32[b_word];
+    float s0 = decode_ue4m3_basalt(d_word & 0xFFu);
+    float s1 = decode_ue4m3_basalt((d_word >> 8) & 0xFFu);
+    float s2 = decode_ue4m3_basalt((d_word >> 16) & 0xFFu);
+    float s3 = decode_ue4m3_basalt((d_word >> 24) & 0xFFu);
+
+    uint q0 = w_u32[b_word + 1u];
+    uint q1 = w_u32[b_word + 2u];
+    uint q2 = w_u32[b_word + 3u];
+    uint q3 = w_u32[b_word + 4u];
+    uint q4 = w_u32[b_word + 5u];
+    uint q5 = w_u32[b_word + 6u];
+    uint q6 = w_u32[b_word + 7u];
+    uint q7 = w_u32[b_word + 8u];
+
+    uint x_base = ib * 16u;
+    float xd0 = x_d[ib * 2u];
+    float xd1 = x_d[ib * 2u + 1u];
+
+    int d0 = dot_nibble_word(q0, x_q[x_base + 0u], false)
+           + dot_nibble_word(q1, x_q[x_base + 1u], false)
+           + dot_nibble_word(q0, x_q[x_base + 2u], true)
+           + dot_nibble_word(q1, x_q[x_base + 3u], true);
+    int d1 = dot_nibble_word(q2, x_q[x_base + 4u], false)
+           + dot_nibble_word(q3, x_q[x_base + 5u], false)
+           + dot_nibble_word(q2, x_q[x_base + 6u], true)
+           + dot_nibble_word(q3, x_q[x_base + 7u], true);
+    int d2 = dot_nibble_word(q4, x_q[x_base + 8u], false)
+           + dot_nibble_word(q5, x_q[x_base + 9u], false)
+           + dot_nibble_word(q4, x_q[x_base + 10u], true)
+           + dot_nibble_word(q5, x_q[x_base + 11u], true);
+    int d3 = dot_nibble_word(q6, x_q[x_base + 12u], false)
+           + dot_nibble_word(q7, x_q[x_base + 13u], false)
+           + dot_nibble_word(q6, x_q[x_base + 14u], true)
+           + dot_nibble_word(q7, x_q[x_base + 15u], true);
+
+    return float(d0) * (s0 * xd0) + float(d1) * (s1 * xd0)
+         + float(d2) * (s2 * xd1) + float(d3) * (s3 * xd1);
+}
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= pc.num_active) return;
+
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.n_ff) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+
+    uint exp_base = expert_byte_off[slot] >> 2;
+    uint row_stride = pc.num_blocks_embd * 9u;
+    uint g_base = exp_base + row * row_stride;
+    uint u_base = exp_base + pc.up_off_u32 + row * row_stride;
+
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+    for (uint ib = lane; ib < pc.num_blocks_embd; ib += sg_size) {
+        acc_g += dot_block_nvfp4(g_base + ib * 9u, ib);
+        acc_u += dot_block_nvfp4(u_base + ib * 9u, ib);
+    }
+
+    float g = subgroupAdd(acc_g);
+    float u = subgroupAdd(acc_u);
+    if (lane == 0u) {
+        float s_gate = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32]);
+        float s_up   = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 1u]);
+        float gs = g * s_gate;
+        float us = u * s_up;
+        mid_f[slot * pc.n_ff + row] = (gs / (1.0 + exp(-gs))) * us;
+    }
+}

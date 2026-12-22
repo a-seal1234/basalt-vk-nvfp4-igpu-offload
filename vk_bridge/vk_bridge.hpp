@@ -1,0 +1,78 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::vk_bridge {
+
+struct ImportedLayer {
+    void* host_ptr = nullptr;
+    size_t size_bytes = 0;
+    bool valid = false;
+    void* vk_buffer = nullptr;
+    void* vk_memory = nullptr;
+};
+
+class VkBridge {
+public:
+    VkBridge();
+    ~VkBridge();
+
+    VkBridge(const VkBridge&) = delete;
+    VkBridge& operator=(const VkBridge&) = delete;
+
+    // Initialize Vulkan on renderD129 (fallback: INTEGRATED_GPU), async compute queue, Wave32 pipeline.
+    bool init(const std::string& spv_path, std::string& err);
+    bool is_ready() const { return ready_; }
+
+    // Zero-copy import a single layer's host expert span.
+    // Strictly checks 4096-byte pointer alignment and 4096-byte size alignment.
+    bool register_layer(int layer, void* host_ptr, size_t size_bytes, std::string& err);
+    bool has_layer(int layer) const;
+
+    // Batched matvec for all missed experts of a single layer in one vkQueueSubmit + fence wait.
+    // x_q: num_blocks * 64 int8 values (packed uint32)
+    // x_d: num_blocks * 2 float scales
+    // expert_byte_offs: num_active byte offsets into layer's host buffer
+    // out_y: num_active * M floats
+    bool dispatch_matvec(int layer,
+                         uint32_t M,
+                         uint32_t num_blocks,
+                         const uint32_t* expert_byte_offs,
+                         uint32_t num_active,
+                         const int8_t* x_q,
+                         const float* x_d,
+                         float* out_y,
+                         std::string& err);
+
+    // 2-pass single-submit full-expert dispatch (Pass 1: gate/up+SwiGLU -> barrier -> Pass 2: down).
+    bool init_2pass(const std::string& gate_up_spv, const std::string& down_spv, std::string& err);
+    bool dispatch_expert_2pass(const void* expert_blob,
+                               size_t expert_bytes,
+                               uint32_t n_embd,
+                               uint32_t n_ff,
+                               uint32_t up_off_bytes,
+                               uint32_t down_off_bytes,
+                               uint32_t tail_off_bytes,
+                               const void* q8_0_act,
+                               float* out_y,
+                               std::string& err);
+
+    void shutdown();
+
+private:
+    bool ready_ = false;
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// Global toggle set by CLI --host-backend vulkan
+void set_vk_offload_enabled(bool enabled);
+bool is_vk_offload_enabled();
+
+// Unpack ggml block_q8_0 (34 bytes: fp16 d + int8 qs[32]) into aligned SOA (x_q, x_d).
+void unpack_q8_0_to_soa(const void* q8_0_ptr, size_t num_q8_blocks, int8_t* x_q_out, float* x_d_out);
+
+} // namespace basalt::vk_bridge

@@ -80,6 +80,10 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
+    if (o.host_backend != "cpu" && o.host_backend != "vulkan") {
+        basalt::log::error("basalt generate", "invalid --host-backend (expected cpu or vulkan)");
+        return 2;
+    }
     return std::nullopt;
 }
 

@@ -34,6 +34,9 @@
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
+#ifdef BASALT_VULKAN_OFFLOAD
+#include "vk_bridge/vk_bridge.hpp"
+#endif
 
 namespace basalt::core {
 
@@ -371,10 +374,70 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.multi_entries;
         }
     const auto c3 = std::chrono::steady_clock::now();
+#ifdef BASALT_VULKAN_OFFLOAD
+    if (basalt::vk_bridge::is_vk_offload_enabled()) {
+        static std::atomic<uint64_t> g_vk_dispatches{0};
+        static std::atomic<uint64_t> g_cpu_fallbacks{0};
+        static bool vk_init_attempted = false;
+        static bool vk_2p_ok = false;
+        static basalt::vk_bridge::VkBridge vk_bridge;
+        if (!vk_init_attempted) {
+            vk_init_attempted = true;
+            std::atexit([]() {
+                basalt::log::info("basalt", "vk_bridge stats: vk_dispatches=%llu cpu_fallbacks=%llu",
+                                  (unsigned long long) g_vk_dispatches.load(),
+                                  (unsigned long long) g_cpu_fallbacks.load());
+            });
+            std::string verr;
+            if (vk_bridge.init(BASALT_VK_SPV_PATH, verr)) {
+                const std::string spv_dir = std::filesystem::path(BASALT_VK_SPV_PATH).parent_path().string();
+                vk_2p_ok = vk_bridge.init_2pass(spv_dir + "/nvfp4_gate_up_swiglu.spv",
+                                                spv_dir + "/nvfp4_down.spv", verr);
+                if (vk_2p_ok) {
+                    basalt::log::info("basalt", "vk_bridge: 2-pass NVFP4 pipeline ready on renderD129 (Wave32 async compute)");
+                } else {
+                    basalt::log::warn("basalt", "vk_bridge: init_2pass failed (%s), falling back to CPU", verr.c_str());
+                }
+            } else {
+                basalt::log::warn("basalt", "vk_bridge: init failed (%s), falling back to CPU", verr.c_str());
+            }
+        }
+        const NativeFmt& fmt = lay.fmt[(size_t) d.layers];
+        const bool is_nvfp4 = (fmt.gu_type == GGML_TYPE_NVFP4 && fmt.up_type == GGML_TYPE_NVFP4 &&
+                               fmt.d_type == GGML_TYPE_NVFP4 && fmt.tail > 0 &&
+                               (fmt.n_embd % 64) == 0 && (fmt.n_ff % 64) == 0);
+        if (vk_2p_ok && is_nvfp4 && !d.prompt) {
+            std::string derr;
+            bool all_ok = true;
+            for (int j = 0; j < njobs; ++j) {
+                const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
+                if (jb.nt == 1 && jb.blob != nullptr && jb.nact[0] != nullptr && jb.out[0] != nullptr) {
+                    const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
+                    if (vk_bridge.dispatch_expert_2pass(jb.blob, fmt.bytes,
+                                                        (uint32_t) fmt.n_embd, (uint32_t) fmt.n_ff,
+                                                        (uint32_t) fmt.up_off, (uint32_t) fmt.down_off,
+                                                        tail_off, jb.nact[0], jb.out[0], derr)) {
+                        g_vk_dispatches.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+                all_ok = false;
+                g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&jb), 1, !d.prompt);
+            }
+            (void) all_ok;
+            goto after_pool_run;
+        }
+        g_cpu_fallbacks.fetch_add((uint64_t) njobs, std::memory_order_relaxed);
+    }
+#endif
     // the pool takes at most kMaxSplitMulti jobs a batch
     for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
         d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
                                        std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt);
+#ifdef BASALT_VULKAN_OFFLOAD
+after_pool_run:
+#endif
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {

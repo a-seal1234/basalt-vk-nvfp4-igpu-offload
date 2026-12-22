@@ -1,0 +1,112 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Pass 2: down NVFP4 matvec reading float SwiGLU intermediate directly (Wave32 locked on host)
+// Avoids a separate requant pass; fuses s_down global scale multiply.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_embd;        // rows in down
+    uint num_blocks_ff; // n_ff / 64 (each block_nvfp4 = 36 bytes = 9 uint32 words)
+    uint num_active;    // missed experts batched in this submit
+    uint down_off_u32;  // word offset from expert base to down matrix
+    uint tail_off_u32;  // word offset from expert base to FP32 {s_gate, s_up, s_down, 0}
+    uint n_ff;          // stride in mid_f
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightBuf {
+    uint w_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer ExpertOffBuf {
+    uint expert_byte_off[];
+};
+
+layout(std430, binding = 2) readonly buffer MidFBuf {
+    float mid_f[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutBuf {
+    float out_y[];
+};
+
+float decode_e2m1_f(uint nib) {
+    // exact magnitudes: 0, 0.5, 1, 1.5, 2, 3, 4, 6
+    uint mag2 = (0xC8643210u >> ((nib & 7u) * 4u)) & 0xFu;
+    float v = float(mag2) * 0.5;
+    return ((nib & 8u) != 0u) ? -v : v;
+}
+
+float decode_ue4m3_basalt_f(uint x) {
+    x &= 0x7Fu;
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    uint e = x >> 3;
+    uint m = x & 7u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+}
+
+float dot_qs_word(uint qs_word, uint x_base, bool high) {
+    uint shift = high ? 4u : 0u;
+    float s = 0.0;
+    s += decode_e2m1_f((qs_word >> (0u + shift)) & 0xFu) * mid_f[x_base + 0u];
+    s += decode_e2m1_f((qs_word >> (8u + shift)) & 0xFu) * mid_f[x_base + 1u];
+    s += decode_e2m1_f((qs_word >> (16u + shift)) & 0xFu) * mid_f[x_base + 2u];
+    s += decode_e2m1_f((qs_word >> (24u + shift)) & 0xFu) * mid_f[x_base + 3u];
+    return s;
+}
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= pc.num_active) return;
+
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.n_embd) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+
+    uint exp_base = expert_byte_off[slot] >> 2;
+    uint row_stride = pc.num_blocks_ff * 9u;
+    uint d_base = exp_base + pc.down_off_u32 + row * row_stride;
+    uint mid_base = slot * pc.n_ff;
+
+    float acc = 0.0;
+    for (uint ib = lane; ib < pc.num_blocks_ff; ib += sg_size) {
+        uint b_word = d_base + ib * 9u;
+        uint dw = w_u32[b_word];
+        float s0 = decode_ue4m3_basalt_f(dw & 0xFFu);
+        float s1 = decode_ue4m3_basalt_f((dw >> 8) & 0xFFu);
+        float s2 = decode_ue4m3_basalt_f((dw >> 16) & 0xFFu);
+        float s3 = decode_ue4m3_basalt_f((dw >> 24) & 0xFFu);
+
+        uint q0 = w_u32[b_word + 1u];
+        uint q1 = w_u32[b_word + 2u];
+        uint q2 = w_u32[b_word + 3u];
+        uint q3 = w_u32[b_word + 4u];
+        uint q4 = w_u32[b_word + 5u];
+        uint q5 = w_u32[b_word + 6u];
+        uint q6 = w_u32[b_word + 7u];
+        uint q7 = w_u32[b_word + 8u];
+
+        uint xb = mid_base + ib * 64u;
+        float v0 = dot_qs_word(q0, xb + 0u, false) + dot_qs_word(q1, xb + 4u, false)
+                 + dot_qs_word(q0, xb + 8u, true)  + dot_qs_word(q1, xb + 12u, true);
+        float v1 = dot_qs_word(q2, xb + 16u, false) + dot_qs_word(q3, xb + 20u, false)
+                 + dot_qs_word(q2, xb + 24u, true)  + dot_qs_word(q3, xb + 28u, true);
+        float v2 = dot_qs_word(q4, xb + 32u, false) + dot_qs_word(q5, xb + 36u, false)
+                 + dot_qs_word(q4, xb + 40u, true)  + dot_qs_word(q5, xb + 44u, true);
+        float v3 = dot_qs_word(q6, xb + 48u, false) + dot_qs_word(q7, xb + 52u, false)
+                 + dot_qs_word(q6, xb + 56u, true)  + dot_qs_word(q7, xb + 60u, true);
+
+        acc += v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
+    }
+
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        float s_down = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 2u]);
+        out_y[slot * pc.n_embd + row] = sum * s_down;
+    }
+}

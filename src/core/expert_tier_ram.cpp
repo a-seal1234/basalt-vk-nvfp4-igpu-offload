@@ -151,6 +151,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+#ifdef BASALT_VULKAN_OFFLOAD
+        // Strict 4096-byte check for VK_EXT_external_memory_host import (fallback to CPU if unaligned).
+        if (reinterpret_cast<uintptr_t>(ram_[(size_t) l]) % 4096u != 0u || (span % 4096u) != 0u) {
+            basalt::log::warn(s_.area.c_str(), "layer %d host span (%zu bytes) not 4096-aligned; staying on CPU", l, (size_t) span);
+        } else {
+            extern "C" void basalt_record_vk_ram_span(int layer, void* ptr, size_t size_bytes);
+            basalt_record_vk_ram_span(l, ram_[(size_t) l], (size_t) span);
+        }
+#endif
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
