@@ -36,6 +36,7 @@
 #include "basalt/log.hpp"
 #ifdef BASALT_VULKAN_OFFLOAD
 #include "vk_bridge/vk_bridge.hpp"
+extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long long cpu_f);
 #endif
 
 namespace basalt::core {
@@ -453,6 +454,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&jb), 1, !d.prompt);
             }
             drain_all();
+            basalt_vk_write_stats((unsigned long long) g_vk_dispatches.load(std::memory_order_relaxed),
+                                  (unsigned long long) g_cpu_fallbacks.load(std::memory_order_relaxed));
             goto after_pool_run;
         }
         g_cpu_fallbacks.fetch_add((uint64_t) njobs, std::memory_order_relaxed);

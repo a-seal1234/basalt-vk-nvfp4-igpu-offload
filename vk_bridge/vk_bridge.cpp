@@ -1101,6 +1101,28 @@ int get_vk_no_spin() { return g_vk_no_spin.load(std::memory_order_relaxed); }
 void set_vk_max_nt(int max_nt) { g_vk_max_nt.store(std::clamp(max_nt, 1, 8), std::memory_order_relaxed); }
 int get_vk_max_nt() { return g_vk_max_nt.load(std::memory_order_relaxed); }
 
+extern "C" int basalt_get_vk_no_spin() {
+    return g_vk_no_spin.load(std::memory_order_relaxed);
+}
+
+extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long long cpu_f) {
+    static std::atomic<unsigned long long> last_total{0};
+    unsigned long long tot = vk_d + cpu_f;
+    unsigned long long prev = last_total.load(std::memory_order_relaxed);
+    if (tot - prev < 250 && tot != 0) return;
+    last_total.store(tot, std::memory_order_relaxed);
+    double pct = (tot > 0) ? (100.0 * static_cast<double>(vk_d) / static_cast<double>(tot)) : 0.0;
+    std::ofstream sf("/tmp/basalt_vk_stats.log", std::ios::trunc);
+    if (sf) {
+        sf << "offload=" << (is_vk_offload_enabled() ? 1 : 0)
+           << " max_nt=" << get_vk_max_nt()
+           << " no_spin=" << get_vk_no_spin()
+           << " vk_dispatches=" << vk_d
+           << " cpu_fallbacks=" << cpu_f
+           << " offload_pct=" << pct << "\n";
+    }
+}
+
 namespace {
 struct ConfigWatcher {
     std::atomic<bool> stop{false};

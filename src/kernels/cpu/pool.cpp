@@ -18,6 +18,8 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
+extern "C" int basalt_get_vk_no_spin();
+
 namespace basalt::kernels::cpu {
 
 struct ExpertPool::Exl3PoolBuf {
@@ -214,12 +216,8 @@ void ExpertPool::worker(int id) {
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            static const int g_vk_spin_us = [] {
-                const char* s = std::getenv("BASALT_VK_NO_SPIN");
-                if (!s) return -1;
-                int v = std::atoi(s);
-                return (v <= 0) ? 0 : v; // "1" -> 1 us, "50" -> 50 us, "0" -> immediate sleep
-            }();
+            const int cfg_ns = basalt_get_vk_no_spin();
+            const int g_vk_spin_us = (cfg_ns >= 0) ? cfg_ns : -1;
             if (g_vk_spin_us != 0) {
                 const auto limit = (g_vk_spin_us > 0)
                                        ? std::chrono::microseconds(g_vk_spin_us)
