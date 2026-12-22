@@ -266,7 +266,8 @@ int main() {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p2);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl2, 0, 1, &dss[1], 0, nullptr);
         vkCmdPushConstants(cmd, pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
-        vkCmdDispatch(cmd, (n_embd + 3u)/4u, num_active, 1);
+        const uint32_t dn_rows_per_wg = (nb_ff <= 10u) ? 12u : 4u;
+        vkCmdDispatch(cmd, (n_embd + dn_rows_per_wg - 1u) / dn_rows_per_wg, num_active, 1);
         vkEndCommandBuffer(cmd);
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;

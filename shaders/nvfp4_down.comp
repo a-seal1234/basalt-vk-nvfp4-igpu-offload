@@ -2,6 +2,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 // Pass 2: down NVFP4 matvec reading float SwiGLU intermediate directly (Wave32 locked on host)
 // Avoids a separate requant pass; fuses s_down global scale multiply.
@@ -99,17 +100,94 @@ void main() {
     uint slot = gl_WorkGroupID.y;
     if (slot >= pc.num_active) return;
 
-    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    if (row >= pc.n_embd) return;
-
     uint lane = gl_SubgroupInvocationID;
     uint sg_size = gl_SubgroupSize;
     uint nt = (pc.nt == 0u) ? 1u : min(pc.nt, 8u);
 
     uint exp_base = expert_byte_off[slot] >> 2;
     uint row_stride = pc.num_blocks_ff * 9u;
-    uint d_base = exp_base + pc.down_off_u32 + row * row_stride;
     uint mid_base = (slot * nt) * pc.n_ff;
+
+    // Fast path: 3 rows per Wave32 subgroup when num_blocks_ff <= 10 (e.g. n_ff=640 -> 30/32 lanes active).
+    if (pc.num_blocks_ff <= 10u && pc.num_blocks_ff > 0u) {
+        uint local_row = lane / pc.num_blocks_ff;
+        uint ib = lane - local_row * pc.num_blocks_ff;
+        uint row = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 3u + local_row;
+        bool is_active = (local_row < 3u) && (row < pc.n_embd);
+
+        uint dw = 0u, q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u, q4 = 0u, q5 = 0u, q6 = 0u, q7 = 0u;
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        if (is_active) {
+            uint b_word = exp_base + pc.down_off_u32 + row * row_stride + ib * 9u;
+            dw = w_u32[b_word];
+            q0 = w_u32[b_word + 1u]; q1 = w_u32[b_word + 2u];
+            q2 = w_u32[b_word + 3u]; q3 = w_u32[b_word + 4u];
+            q4 = w_u32[b_word + 5u]; q5 = w_u32[b_word + 6u];
+            q6 = w_u32[b_word + 7u]; q7 = w_u32[b_word + 8u];
+            s0 = decode_ue4m3_basalt_f(dw & 0xFFu);
+            s1 = decode_ue4m3_basalt_f((dw >> 8) & 0xFFu);
+            s2 = decode_ue4m3_basalt_f((dw >> 16) & 0xFFu);
+            s3 = decode_ue4m3_basalt_f((dw >> 24) & 0xFFu);
+        }
+
+        if (nt == 1u) {
+            float v = 0.0;
+            if (is_active) {
+                uint xb = mid_base + ib * 64u;
+                float v0 = dot_qs_word(q0, xb + 0u, false) + dot_qs_word(q1, xb + 4u, false)
+                         + dot_qs_word(q0, xb + 8u, true)  + dot_qs_word(q1, xb + 12u, true);
+                float v1 = dot_qs_word(q2, xb + 16u, false) + dot_qs_word(q3, xb + 20u, false)
+                         + dot_qs_word(q2, xb + 24u, true)  + dot_qs_word(q3, xb + 28u, true);
+                float v2 = dot_qs_word(q4, xb + 32u, false) + dot_qs_word(q5, xb + 36u, false)
+                         + dot_qs_word(q4, xb + 40u, true)  + dot_qs_word(q5, xb + 44u, true);
+                float v3 = dot_qs_word(q6, xb + 48u, false) + dot_qs_word(q7, xb + 52u, false)
+                         + dot_qs_word(q6, xb + 56u, true)  + dot_qs_word(q7, xb + 60u, true);
+                v = v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
+            }
+            float o;
+            o = subgroupShuffle(v, min(lane + 8u, 31u)); if (is_active && ib + 8u < pc.num_blocks_ff) v += o;
+            o = subgroupShuffle(v, min(lane + 4u, 31u)); if (is_active && ib + 4u < pc.num_blocks_ff) v += o;
+            o = subgroupShuffle(v, min(lane + 2u, 31u)); if (is_active && ib + 2u < pc.num_blocks_ff) v += o;
+            o = subgroupShuffle(v, min(lane + 1u, 31u)); if (is_active && ib + 1u < pc.num_blocks_ff) v += o;
+            if (is_active && ib == 0u) {
+                float s_down = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 2u]);
+                out_y[slot * pc.n_embd + row] = v * s_down;
+            }
+            return;
+        }
+
+        float acc[8];
+        for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+        if (is_active) {
+            uint ib_off = ib * 64u;
+            eval_subblock_nt(q0, q1, s0, mid_base, ib_off + 0u,  pc.n_ff, nt, acc, true);
+            eval_subblock_nt(q2, q3, s1, mid_base, ib_off + 16u, pc.n_ff, nt, acc, false);
+            eval_subblock_nt(q4, q5, s2, mid_base, ib_off + 32u, pc.n_ff, nt, acc, false);
+            eval_subblock_nt(q6, q7, s3, mid_base, ib_off + 48u, pc.n_ff, nt, acc, false);
+        }
+        float s_down = 0.0;
+        if (is_active && ib == 0u) {
+            s_down = uintBitsToFloat(w_u32[exp_base + pc.tail_off_u32 + 2u]);
+        }
+        for (uint t = 0u; t < 8u; ++t) {
+            if (t >= nt) break;
+            float v = acc[t];
+            float o;
+            o = subgroupShuffle(v, min(lane + 8u, 31u)); if (is_active && ib + 8u < pc.num_blocks_ff) v += o;
+            o = subgroupShuffle(v, min(lane + 4u, 31u)); if (is_active && ib + 4u < pc.num_blocks_ff) v += o;
+            o = subgroupShuffle(v, min(lane + 2u, 31u)); if (is_active && ib + 2u < pc.num_blocks_ff) v += o;
+            o = subgroupShuffle(v, min(lane + 1u, 31u)); if (is_active && ib + 1u < pc.num_blocks_ff) v += o;
+            if (is_active && ib == 0u) {
+                out_y[(slot * nt + t) * pc.n_embd + row] = v * s_down;
+            }
+        }
+        return;
+    }
+
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.n_embd) return;
+
+    uint d_base = exp_base + pc.down_off_u32 + row * row_stride;
 
     if (nt == 1u) {
         float acc = 0.0;

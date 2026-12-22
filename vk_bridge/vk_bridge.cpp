@@ -1281,7 +1281,8 @@ bool VkBridge::dispatch_expert_2pass(const void* expert_blob,
     vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_dn);
     vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &impl_->ds_dn, 0, nullptr);
     vkCmdPushConstants(impl_->cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
-    vkCmdDispatch(impl_->cmd, (n_embd + 3u) / 4u, 1u, 1u);
+    const uint32_t dn_rows_per_wg = (nb_ff <= 10u) ? 12u : 4u;
+    vkCmdDispatch(impl_->cmd, (n_embd + dn_rows_per_wg - 1u) / dn_rows_per_wg, 1u, 1u);
     vkEndCommandBuffer(impl_->cmd);
 
     vkResetFences(impl_->device, 1, &impl_->fence);
@@ -1387,7 +1388,8 @@ bool VkBridge::submit_expert_2pass_async(const void* expert_blob,
     vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_dn);
     vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &impl_->ds_dn, 0, nullptr);
     vkCmdPushConstants(impl_->cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
-    vkCmdDispatch(impl_->cmd, (n_embd + 3u) / 4u, 1u, 1u);
+    const uint32_t dn_rows_per_wg = (nb_ff <= 10u) ? 12u : 4u;
+    vkCmdDispatch(impl_->cmd, (n_embd + dn_rows_per_wg - 1u) / dn_rows_per_wg, 1u, 1u);
     vkEndCommandBuffer(impl_->cmd);
 
     vkResetFences(impl_->device, 1, &impl_->fence);
@@ -1535,7 +1537,8 @@ bool VkBridge::submit_expert_2pass_slot(int slot,
     vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_dn);
     vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &s.ds_dn, 0, nullptr);
     vkCmdPushConstants(s.cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
-    vkCmdDispatch(s.cmd, (n_embd + 3u) / 4u, 1u, 1u);
+    const uint32_t dn_rows_per_wg = (nb_ff <= 10u) ? 12u : 4u;
+    vkCmdDispatch(s.cmd, (n_embd + dn_rows_per_wg - 1u) / dn_rows_per_wg, 1u, 1u);
     vkEndCommandBuffer(s.cmd);
     const auto t_prep_end = std::chrono::steady_clock::now();
 
@@ -1726,7 +1729,8 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
         PC2 pc2{b.n_embd, b.n_ff / 64u, 1u, b.down_off_bytes / 4u, b.tail_off_bytes / 4u, b.n_ff, static_cast<uint32_t>(b.nt)};
         vkCmdBindDescriptorSets(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &s.ds_dn, 0, nullptr);
         vkCmdPushConstants(impl_->batch_cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
-        vkCmdDispatch(impl_->batch_cmd, (b.n_embd + 3u) / 4u, 1u, 1u);
+        const uint32_t dn_rows_per_wg = ((b.n_ff / 64u) <= 10u) ? 12u : 4u;
+        vkCmdDispatch(impl_->batch_cmd, (b.n_embd + dn_rows_per_wg - 1u) / dn_rows_per_wg, 1u, 1u);
     }
     if (do_ts) {
         vkCmdWriteTimestamp(impl_->batch_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->ts_pool, 2);
