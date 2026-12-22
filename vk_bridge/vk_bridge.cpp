@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -591,7 +592,9 @@ void VkBridge::shutdown() {
 }
 
 namespace {
-bool g_vk_offload_enabled = false;
+std::atomic<bool> g_vk_offload_enabled{false};
+std::atomic<int> g_vk_no_spin{-1};
+std::atomic<int> g_vk_max_nt{8};
 
 float fp16_to_fp32(uint16_t h) {
     uint32_t sign = static_cast<uint32_t>(h >> 15) & 1u;
@@ -1086,8 +1089,14 @@ bool VkBridge::wait_expert_2pass_slot(int slot, uint32_t n_embd, float* out_y, s
     return true;
 }
 
-void set_vk_offload_enabled(bool enabled) { g_vk_offload_enabled = enabled; }
-bool is_vk_offload_enabled() { return g_vk_offload_enabled; }
+void set_vk_offload_enabled(bool enabled) { g_vk_offload_enabled.store(enabled, std::memory_order_relaxed); }
+bool is_vk_offload_enabled() { return g_vk_offload_enabled.load(std::memory_order_relaxed); }
+
+void set_vk_no_spin(int us) { g_vk_no_spin.store(us, std::memory_order_relaxed); }
+int get_vk_no_spin() { return g_vk_no_spin.load(std::memory_order_relaxed); }
+
+void set_vk_max_nt(int max_nt) { g_vk_max_nt.store(std::clamp(max_nt, 1, 8), std::memory_order_relaxed); }
+int get_vk_max_nt() { return g_vk_max_nt.load(std::memory_order_relaxed); }
 
 void unpack_q8_0_to_soa(const void* q8_0_ptr, size_t num_q8_blocks, int8_t* x_q_out, float* x_d_out) {
     const auto* src = static_cast<const uint8_t*>(q8_0_ptr);

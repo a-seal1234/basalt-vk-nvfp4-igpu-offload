@@ -426,9 +426,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
                 n_inflight = 0;
             };
+            const int vk_max_nt = basalt::vk_bridge::get_vk_max_nt();
             for (int j = 0; j < njobs; ++j) {
                 const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
-                if (jb.nt >= 1 && jb.nt <= 8 && jb.blob != nullptr) {
+                if (jb.nt >= 1 && jb.nt <= vk_max_nt && jb.blob != nullptr) {
                     const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
                     bool queued_all = true;
                     for (int t = 0; t < jb.nt; ++t) {
