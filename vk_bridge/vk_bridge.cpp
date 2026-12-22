@@ -38,6 +38,7 @@ struct HostBuf {
     void* ptr = nullptr;
     size_t size = 0;
     bool owns_ptr = false;
+    bool mapped_vk = false;
 };
 
 uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties& props,
@@ -295,16 +296,64 @@ struct VkBridge::Impl {
 
     bool alloc_io_buf(size_t min_bytes, HostBuf& out, std::string& err) {
         size_t sz = (min_bytes + 4095u) & ~size_t(4095u);
-        void* p = nullptr;
-        if (posix_memalign(&p, 4096, sz) != 0 || !p) {
-            err = "posix_memalign failed for I/O buffer";
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = sz;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device, &bci, nullptr, &out.buffer) != VK_SUCCESS) {
+            err = "vkCreateBuffer failed for native GTT I/O buffer";
             return false;
         }
-        std::memset(p, 0, sz);
-        return import_host(p, sz, out, true, err);
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device, out.buffer, &req);
+        uint32_t mt = find_mem_type(mem_props, req.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) {
+            mt = find_mem_type(mem_props, req.memoryTypeBits,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+        if (mt == UINT32_MAX) {
+            vkDestroyBuffer(device, out.buffer, nullptr);
+            out.buffer = VK_NULL_HANDLE;
+            err = "No HOST_VISIBLE|HOST_COHERENT memory type for native GTT I/O buffer";
+            return false;
+        }
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mt;
+        VkResult r_alloc = vkAllocateMemory(device, &mai, nullptr, &out.memory);
+        VkResult r_bind = (r_alloc == VK_SUCCESS)
+            ? vkBindBufferMemory(device, out.buffer, out.memory, 0) : r_alloc;
+        void* mp = nullptr;
+        VkResult r_map = (r_bind == VK_SUCCESS)
+            ? vkMapMemory(device, out.memory, 0, sz, 0, &mp) : r_bind;
+        if (r_alloc != VK_SUCCESS || r_bind != VK_SUCCESS || r_map != VK_SUCCESS || !mp) {
+            if (out.memory != VK_NULL_HANDLE) vkFreeMemory(device, out.memory, nullptr);
+            vkDestroyBuffer(device, out.buffer, nullptr);
+            out = HostBuf{};
+            err = "Native GTT I/O buffer alloc/bind/map failed alloc=" +
+                  std::to_string(static_cast<int>(r_alloc)) +
+                  " bind=" + std::to_string(static_cast<int>(r_bind)) +
+                  " map=" + std::to_string(static_cast<int>(r_map));
+            return false;
+        }
+        std::memset(mp, 0, sz);
+        out.ptr = mp;
+        out.size = sz;
+        out.owns_ptr = false;
+        out.mapped_vk = true;
+        return true;
     }
 
     void destroy_buf(HostBuf& b) {
+        if (b.mapped_vk && b.memory != VK_NULL_HANDLE) vkUnmapMemory(device, b.memory);
         if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b.buffer, nullptr);
         if (b.memory != VK_NULL_HANDLE) vkFreeMemory(device, b.memory, nullptr);
         if (b.owns_ptr && b.ptr) std::free(b.ptr);
