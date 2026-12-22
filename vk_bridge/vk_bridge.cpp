@@ -730,10 +730,17 @@ bool VkBridge::init_2pass(const std::string& gate_up_spv, const std::string& dow
     vkUpdateDescriptorSets(impl_->device, 9, ws, 0, nullptr);
 
     // Import all recorded per-layer ram_[l] spans ONCE at startup (zero vkAllocateMemory during decode).
+    {
+        std::ofstream df("/tmp/basalt_vk_diag.log", std::ios::trunc);
+        if (df) df << "INIT_2PASS recorded_spans=" << g_recorded_spans.size() << "\n";
+    }
     for (size_t l = 0; l < g_recorded_spans.size(); ++l) {
         if (g_recorded_spans[l].ptr && g_recorded_spans[l].size > 0) {
             std::string lerr;
-            register_layer(static_cast<int>(l), g_recorded_spans[l].ptr, g_recorded_spans[l].size, lerr);
+            bool ok = register_layer(static_cast<int>(l), g_recorded_spans[l].ptr, g_recorded_spans[l].size, lerr);
+            std::ofstream df("/tmp/basalt_vk_diag.log", std::ios::app);
+            if (df) df << "REGISTER layer=" << l << " ptr=" << g_recorded_spans[l].ptr
+                       << " sz=" << g_recorded_spans[l].size << " ok=" << ok << " err=" << lerr << "\n";
         }
     }
 
@@ -829,6 +836,20 @@ bool VkBridge::dispatch_expert_2pass(const void* expert_blob,
         }
     }
     if (!found_layer) {
+        static std::atomic<int> diag_cnt{0};
+        if (diag_cnt.fetch_add(1, std::memory_order_relaxed) < 3) {
+            std::ofstream df("/tmp/basalt_vk_diag.log", std::ios::app);
+            if (df) {
+                df << "REJECTED blob=" << expert_blob << " bytes=" << expert_bytes
+                   << " n_embd=" << n_embd << " n_ff=" << n_ff
+                   << " recorded_spans=" << g_recorded_spans.size()
+                   << " imported_layers=" << impl_->layers.size();
+                if (!impl_->layers.empty() && impl_->layers[0].ptr) {
+                    df << " layer0=[" << impl_->layers[0].ptr << ", sz=" << impl_->layers[0].size << ")";
+                }
+                df << "\n";
+            }
+        }
         err = "Layer not registered for zero-copy ring submit";
         return false;
     }
@@ -921,6 +942,20 @@ bool VkBridge::submit_expert_2pass_async(const void* expert_blob,
         }
     }
     if (!found_layer) {
+        static std::atomic<int> diag_cnt{0};
+        if (diag_cnt.fetch_add(1, std::memory_order_relaxed) < 3) {
+            std::ofstream df("/tmp/basalt_vk_diag.log", std::ios::app);
+            if (df) {
+                df << "REJECTED blob=" << expert_blob << " bytes=" << expert_bytes
+                   << " n_embd=" << n_embd << " n_ff=" << n_ff
+                   << " recorded_spans=" << g_recorded_spans.size()
+                   << " imported_layers=" << impl_->layers.size();
+                if (!impl_->layers.empty() && impl_->layers[0].ptr) {
+                    df << " layer0=[" << impl_->layers[0].ptr << ", sz=" << impl_->layers[0].size << ")";
+                }
+                df << "\n";
+            }
+        }
         err = "Layer not registered for zero-copy ring submit";
         return false;
     }
@@ -1026,6 +1061,20 @@ bool VkBridge::submit_expert_2pass_slot(int slot,
         }
     }
     if (!found_layer) {
+        static std::atomic<int> diag_cnt{0};
+        if (diag_cnt.fetch_add(1, std::memory_order_relaxed) < 3) {
+            std::ofstream df("/tmp/basalt_vk_diag.log", std::ios::app);
+            if (df) {
+                df << "REJECTED blob=" << expert_blob << " bytes=" << expert_bytes
+                   << " n_embd=" << n_embd << " n_ff=" << n_ff
+                   << " recorded_spans=" << g_recorded_spans.size()
+                   << " imported_layers=" << impl_->layers.size();
+                if (!impl_->layers.empty() && impl_->layers[0].ptr) {
+                    df << " layer0=[" << impl_->layers[0].ptr << ", sz=" << impl_->layers[0].size << ")";
+                }
+                df << "\n";
+            }
+        }
         err = "Layer not registered for zero-copy ring submit";
         return false;
     }

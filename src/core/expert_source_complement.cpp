@@ -35,6 +35,10 @@
 #include <vector>
 #include "basalt/log.hpp"
 
+#ifdef BASALT_VULKAN_OFFLOAD
+extern "C" void basalt_record_vk_ram_span(int layer, void* ptr, size_t size_bytes);
+#endif
+
 namespace basalt::core {
 
 namespace {
@@ -461,6 +465,17 @@ bool FileExpertSource::plan_cache_complement(
                                             register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) { pin_landed_complement(); return true; });
     complement_arena_ = arena;
+#ifdef BASALT_VULKAN_OFFLOAD
+    if (arena != nullptr && bytes > 0 && (reinterpret_cast<uintptr_t>(arena) % 4096u) == 0u) {
+        constexpr uint64_t kChunk = 2ull << 30; // 2 GiB (< 4 GiB maxStorageBufferRange)
+        int cidx = 0;
+        for (uint64_t off = 0; off < bytes; off += kChunk, ++cidx) {
+            uint64_t sz = std::min<uint64_t>(kChunk, bytes - off);
+            sz &= ~uint64_t(4095u);
+            if (sz > 0) basalt_record_vk_ram_span(cidx, static_cast<uint8_t*>(arena) + off, (size_t) sz);
+        }
+    }
+#endif
     complement_allocation_ = std::move(allocation);
     complement_host_ = host;
     complement_device_ = nullptr;

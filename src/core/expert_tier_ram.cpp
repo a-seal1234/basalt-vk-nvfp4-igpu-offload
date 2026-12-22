@@ -15,6 +15,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef BASALT_VULKAN_OFFLOAD
+extern "C" void basalt_record_vk_ram_span(int layer, void* ptr, size_t size_bytes);
+#endif
+
 namespace basalt::core {
 
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
@@ -156,7 +160,6 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (reinterpret_cast<uintptr_t>(ram_[(size_t) l]) % 4096u != 0u || (span % 4096u) != 0u) {
             basalt::log::warn(s_.area.c_str(), "layer %d host span (%zu bytes) not 4096-aligned; staying on CPU", l, (size_t) span);
         } else {
-            extern "C" void basalt_record_vk_ram_span(int layer, void* ptr, size_t size_bytes);
             basalt_record_vk_ram_span(l, ram_[(size_t) l], (size_t) span);
         }
 #endif
