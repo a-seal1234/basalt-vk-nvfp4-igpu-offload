@@ -381,7 +381,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         static std::atomic<uint64_t> g_cpu_fallbacks{0};
         static bool vk_init_attempted = false;
         static bool vk_2p_ok = false;
-        static basalt::vk_bridge::VkBridge vk_bridge;
+        basalt::vk_bridge::VkBridge& vk_bridge = basalt::vk_bridge::global_vk_bridge();
         if (!vk_init_attempted) {
             vk_init_attempted = true;
             std::atexit([]() {

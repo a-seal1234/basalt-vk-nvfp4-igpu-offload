@@ -37,6 +37,8 @@
 
 #ifdef BASALT_VULKAN_OFFLOAD
 extern "C" void basalt_record_vk_ram_span(int layer, void* ptr, size_t size_bytes);
+extern "C" void* basalt_alloc_vk_gtt_arena(size_t bytes);
+extern "C" void basalt_free_vk_gtt_arena(void* ptr);
 #endif
 
 namespace basalt::core {
@@ -385,11 +387,19 @@ bool FileExpertSource::plan_cache_complement(
     void* arena = nullptr;
     const uint8_t* host = nullptr;
     bool register_arena = false;   ///< ordinary memory registered with the driver after its reads
+    bool gtt_arena = false;        ///< native Vulkan GTT backing: vk_bridge owns the memory, no pinning
     std::string note;
     // One alignment for both arena paths, so one call releases it whichever way it was chosen.
     constexpr size_t kArenaAlign = 2ull << 20;
     auto release = [&]() {   // nothing is pinned or locked before the reads
         if (arena == nullptr) return;
+#ifdef BASALT_VULKAN_OFFLOAD
+        if (gtt_arena) {
+            basalt_free_vk_gtt_arena(arena);
+            arena = nullptr;
+            return;
+        }
+#endif
         if (allocation.data()) allocation.reset();
         else basalt::platform::free_aligned(arena);
         arena = nullptr;
@@ -397,7 +407,21 @@ bool FileExpertSource::plan_cache_complement(
     if (bytes > 0) {
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
-        if (pin) {
+#ifdef BASALT_VULKAN_OFFLOAD
+        if (bytes <= (13ull << 30)) {
+            // Native Vulkan GTT first: the complement is one vkAllocateMemory'ed HOST_VISIBLE|COHERENT|CACHED
+            // allocation mapped once - the chunk buffers bind over it, so vkQueueSubmit pays no amdgpu
+            // userptr page validation (2.7 ms -> 0.012 ms measured on this APU).
+            arena = basalt_alloc_vk_gtt_arena((size_t) bytes);
+            if (arena != nullptr) {
+                gtt_arena = true;
+                basalt::log::info("basalt", "FileExpertSource: native Vulkan GTT arena (%.2f GiB, "
+                                            "HOST_VISIBLE|COHERENT|CACHED; no userptr imports)",
+                             (double) bytes / 1073741824.0);
+            }
+        }
+#endif
+        if (pin && arena == nullptr) {
             // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
             const bool huge = !pin_reaches_cma(bytes);
             if (!huge)
@@ -461,7 +485,8 @@ bool FileExpertSource::plan_cache_complement(
             load_plan.add(it);
         }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
-                                            lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
+                                            lend_from_slot, additional_gpu_pairs.size(),
+                                            !gtt_arena && arena != nullptr && pin,
                                             register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) { pin_landed_complement(); return true; });
     complement_arena_ = arena;
@@ -479,6 +504,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_allocation_ = std::move(allocation);
     complement_host_ = host;
     complement_device_ = nullptr;
+    complement_gtt_ = gtt_arena;
     complement_slice_at_.clear();
     complement_slice_dev_.clear();
     complement_bytes_ = bytes;
@@ -567,6 +593,16 @@ uint64_t FileExpertSource::pin_pending() const {
 
 void FileExpertSource::release_complement() {
     if (complement_arena_ == nullptr) return;
+#ifdef BASALT_VULKAN_OFFLOAD
+    if (complement_gtt_) {
+        basalt_free_vk_gtt_arena(complement_arena_);
+        complement_arena_ = nullptr;
+        complement_host_ = nullptr;
+        complement_gtt_ = false;
+        complement_ready_ = false;
+        return;
+    }
+#endif
     if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
     else if (pending_complement_.pinned_ok) (void) cudaFreeHost(complement_arena_);
     else {
@@ -627,6 +663,9 @@ void FileExpertSource::repin_join() {
 // Each range registered by itself: the whole arena (as loaded), or the ranges of an earlier WAKE.
 void FileExpertSource::unregister_complement() {
     if (complement_allocation_.allocation_pinned()) return;
+#ifdef BASALT_VULKAN_OFFLOAD
+    if (complement_gtt_) return;   // native GTT memory was never cudaHostRegister'ed
+#endif
     if (complement_arena_ == nullptr) return;
     if (pin_units_.size() >= 2 && pin_state_) {
         for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
@@ -645,6 +684,12 @@ void FileExpertSource::unregister_complement() {
 }
 
 bool FileExpertSource::unpin_complement(std::string& err) {
+#ifdef BASALT_VULKAN_OFFLOAD
+    if (complement_gtt_) {
+        err = "the complement is native Vulkan GTT memory, not registered memory";
+        return false;
+    }
+#endif
     if (complement_allocation_.allocation_pinned()) {
         err = "host VMM keeps the expert RAM pinned";
         return false;

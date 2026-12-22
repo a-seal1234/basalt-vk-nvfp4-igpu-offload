@@ -35,6 +35,10 @@
 #include <vector>
 #include "basalt/log.hpp"
 
+#ifdef BASALT_VULKAN_OFFLOAD
+extern "C" void basalt_free_vk_gtt_arena(void* ptr);
+#endif
+
 namespace basalt::core {
 
 namespace detail {
@@ -358,6 +362,13 @@ void FileExpertSource::close() {
     advise_worker_.reset();   // stop and join before clearing the source buffers
     repin_join();
     if (complement_arena_ != nullptr) {
+#ifdef BASALT_VULKAN_OFFLOAD
+        if (complement_gtt_) {
+            basalt_free_vk_gtt_arena(complement_arena_);
+            complement_arena_ = nullptr;
+            complement_gtt_ = false;
+        } else
+#endif
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
         else if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
         else {

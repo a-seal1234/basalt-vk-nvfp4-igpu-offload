@@ -60,7 +60,8 @@ if(BASALT_VULKAN_OFFLOAD)
   add_dependencies(basalt_vk_bridge basalt_vk_shaders)
   target_include_directories(basalt_vk_bridge PUBLIC "${CMAKE_SOURCE_DIR}" ${Vulkan_INCLUDE_DIRS})
   target_link_libraries(basalt_vk_bridge PUBLIC Vulkan::Vulkan)
-  set_source_files_properties(src/core/expert_source_complement.cpp src/core/expert_tier_ram.cpp
+  set_source_files_properties(src/core/expert_source_complement.cpp src/core/expert_source.cpp
+    src/core/expert_tier_ram.cpp
     PROPERTIES COMPILE_DEFINITIONS "BASALT_VULKAN_OFFLOAD=1")
   target_compile_definitions(basalt_vk_bridge PUBLIC BASALT_VULKAN_OFFLOAD=1 BASALT_VK_SPV_PATH="${_vk_spv}")
 endif()

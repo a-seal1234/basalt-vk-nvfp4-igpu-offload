@@ -102,6 +102,15 @@ public:
 
     void shutdown();
 
+    // Native Vulkan GTT arena for the expert complement: ONE VkDeviceMemory (HOST_VISIBLE | HOST_COHERENT |
+    // HOST_CACHED, RADV memory type 5), mapped once. No HOST_POINTER/userptr import: the complement's chunk
+    // buffers bind directly over this allocation, so vkQueueSubmit pays no amdgpu userptr page validation.
+    // Returns the mapped host pointer (base of the arena) or nullptr when not ready, over the GTT budget,
+    // already allocated, or on allocation failure. bytes gets rounded up with slack for chunk bindings.
+    void* alloc_gtt_arena(size_t bytes, std::string& err);
+    // Frees the GTT arena only when ptr matches the allocated arena.
+    void free_gtt_arena(void* ptr);
+
 private:
     bool ready_ = false;
     struct Impl;
@@ -111,6 +120,9 @@ private:
 // Global toggle set by CLI --host-backend vulkan (hot-switchable at runtime via atomics)
 void set_vk_offload_enabled(bool enabled);
 bool is_vk_offload_enabled();
+
+// The process-wide VkBridge instance (the engine and the complement allocator must share one device).
+VkBridge& global_vk_bridge();
 
 void set_vk_no_spin(int us);
 int get_vk_no_spin();

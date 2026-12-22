@@ -124,6 +124,15 @@ struct VkBridge::Impl {
     VkCommandBuffer batch_cmd = VK_NULL_HANDLE;
     VkFence batch_fence = VK_NULL_HANDLE;
 
+    // Native GTT backing for the expert complement: ONE VkDeviceMemory, mapped once; the per-chunk layer
+    // buffers bind over it (no HOST_POINTER imports, no per-submit amdgpu userptr page validation).
+    struct GttArena {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void* ptr = nullptr;
+        size_t size = 0;
+    };
+    GttArena gtt;
+
     std::vector<HostBuf> layers;
 
     bool import_host(void* ptr, size_t sz, HostBuf& out, bool owns_ptr, std::string& err) {
@@ -474,12 +483,120 @@ bool VkBridge::register_layer(int layer, void* host_ptr, size_t size_bytes, std:
         impl_->layers.resize(static_cast<size_t>(layer) + 1);
     }
     impl_->destroy_buf(impl_->layers[static_cast<size_t>(layer)]);
+    // A pointer inside the native GTT arena binds a buffer view over the one VkDeviceMemory at its offset:
+    // zero copies, zero imports, and the submit ioctl never walks userptr pages.
+    const auto& g = impl_->gtt;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(host_ptr);
+    if (g.mem != VK_NULL_HANDLE && p >= reinterpret_cast<uintptr_t>(g.ptr) &&
+        p + size_bytes <= reinterpret_cast<uintptr_t>(g.ptr) + g.size) {
+        const VkDeviceSize off = static_cast<VkDeviceSize>(p - reinterpret_cast<uintptr_t>(g.ptr));
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = size_bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        if (vkCreateBuffer(impl_->device, &bci, nullptr, &buf) != VK_SUCCESS) {
+            err = "vkCreateBuffer(GTT chunk) failed";
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(impl_->device, buf, &req);
+        if ((off % req.alignment) != 0u || off + req.size > static_cast<VkDeviceSize>(g.size)) {
+            vkDestroyBuffer(impl_->device, buf, nullptr);
+            err = "GTT chunk binding does not fit the arena alignment/size";
+            return false;
+        }
+        if (vkBindBufferMemory(impl_->device, buf, g.mem, off) != VK_SUCCESS) {
+            vkDestroyBuffer(impl_->device, buf, nullptr);
+            err = "vkBindBufferMemory(GTT chunk) failed";
+            return false;
+        }
+        HostBuf& lb = impl_->layers[static_cast<size_t>(layer)];
+        lb.buffer = buf;
+        lb.memory = VK_NULL_HANDLE;   // shared arena memory: freed once with the arena
+        lb.ptr = host_ptr;
+        lb.size = size_bytes;
+        lb.owns_ptr = false;
+        return true;
+    }
     return impl_->import_host(host_ptr, size_bytes, impl_->layers[static_cast<size_t>(layer)], false, err);
 }
 
 bool VkBridge::has_layer(int layer) const {
     return ready_ && layer >= 0 && static_cast<size_t>(layer) < impl_->layers.size() &&
            impl_->layers[static_cast<size_t>(layer)].buffer != VK_NULL_HANDLE;
+}
+
+void* VkBridge::alloc_gtt_arena(size_t bytes, std::string& err) {
+    if (!ready_) { err = "VkBridge not ready"; return nullptr; }
+    if (impl_->gtt.mem != VK_NULL_HANDLE) { err = "GTT arena already allocated"; return nullptr; }
+    // memory type: HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (RADV GTT cached), falling back to
+    // coherent-only / visible-only, always heap 0 (system memory behind the GTT aperture).
+    uint32_t mt = UINT32_MAX;
+    const auto want = [&](uint32_t bits, VkMemoryPropertyFlags need) {
+        for (uint32_t i = 0; i < impl_->mem_props.memoryTypeCount && mt == UINT32_MAX; ++i)
+            if ((bits & (1u << i)) &&
+                (impl_->mem_props.memoryTypes[i].propertyFlags & need) == need)
+                mt = i;
+    };
+    VkBuffer probe = VK_NULL_HANDLE;
+    VkBufferCreateInfo pbi{};
+    pbi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    pbi.size = 4096;
+    pbi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    vkCreateBuffer(impl_->device, &pbi, nullptr, &probe);
+    VkMemoryRequirements req{};
+    if (probe != VK_NULL_HANDLE) {
+        vkGetBufferMemoryRequirements(impl_->device, probe, &req);
+        vkDestroyBuffer(impl_->device, probe, nullptr);
+    }
+    const uint32_t bits = req.memoryTypeBits;
+    want(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    want(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    want(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (mt == UINT32_MAX) { err = "No GTT memory type"; return nullptr; }
+    // Slack past the arena's last chunk: a chunk buffer's requirements size can round up past its span,
+    // and the last chunk may end exactly at the arena's end.
+    const size_t slack = 64ull << 20;
+    const size_t alloc_bytes = ((bytes + slack + 4095u) & ~size_t(4095u));
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = alloc_bytes;
+    mai.memoryTypeIndex = mt;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(impl_->device, &mai, nullptr, &mem) != VK_SUCCESS) {
+        err = "vkAllocateMemory(GTT arena) failed";
+        return nullptr;
+    }
+    void* ptr = nullptr;
+    if (vkMapMemory(impl_->device, mem, 0, alloc_bytes, 0, &ptr) != VK_SUCCESS) {
+        vkFreeMemory(impl_->device, mem, nullptr);
+        err = "vkMapMemory(GTT arena) failed";
+        return nullptr;
+    }
+    impl_->gtt.mem = mem;
+    impl_->gtt.ptr = ptr;
+    impl_->gtt.size = alloc_bytes;
+    std::ofstream df("/tmp/basalt_vk_gtt.log", std::ios::app);
+    if (df)
+        df << "GTT_ARENA bytes=" << bytes << " alloc_bytes=" << alloc_bytes << " mem_type=" << mt
+           << " ptr=" << ptr << " (native GTT: no userptr imports)\n";
+    // Hand the arena out one page into the mapping: decode reads a few bytes before the arena base
+    // (an alignment read that other allocators tolerate) and the mapping must cover it.
+    return static_cast<char*>(ptr) + 4096u;
+}
+
+void VkBridge::free_gtt_arena(void* ptr) {
+    if (!impl_ || ptr == nullptr || impl_->gtt.ptr == nullptr) return;
+    // The arena is handed out one page into the mapping; both the raw base and the handed-out pointer free it.
+    if (impl_->gtt.ptr != ptr && static_cast<char*>(impl_->gtt.ptr) + 4096u != static_cast<char*>(ptr)) return;
+    if (impl_->device != VK_NULL_HANDLE) {
+        vkUnmapMemory(impl_->device, impl_->gtt.mem);
+        vkFreeMemory(impl_->device, impl_->gtt.mem, nullptr);
+    }
+    impl_->gtt = Impl::GttArena{};
 }
 
 bool VkBridge::dispatch_matvec(int layer,
@@ -574,6 +691,11 @@ void VkBridge::shutdown() {
         for (auto& kv : impl_->zc_cache) impl_->destroy_buf(kv.second);
         impl_->zc_cache.clear();
         for (auto& lb : impl_->layers) impl_->destroy_buf(lb);
+        if (impl_->gtt.mem != VK_NULL_HANDLE) {
+            vkUnmapMemory(impl_->device, impl_->gtt.mem);
+            vkFreeMemory(impl_->device, impl_->gtt.mem, nullptr);
+            impl_->gtt = Impl::GttArena{};
+        }
         impl_->destroy_buf(impl_->buf_w_2p);
         impl_->destroy_buf(impl_->buf_mid_2p);
         if (impl_->dpool_2p != VK_NULL_HANDLE) vkDestroyDescriptorPool(impl_->device, impl_->dpool_2p, nullptr);
@@ -648,6 +770,29 @@ extern "C" void basalt_record_vk_ram_span(int layer, void* ptr, size_t size_byte
         g_recorded_spans.resize(static_cast<size_t>(layer) + 1);
     }
     g_recorded_spans[static_cast<size_t>(layer)] = {ptr, size_bytes};
+}
+
+VkBridge& global_vk_bridge() {
+    static VkBridge inst;
+    return inst;
+}
+
+// The expert complement's arena lives in one native GTT allocation: the mapped pointer is handed straight
+// to the loader (no userptr import) and vk_bridge binds the per-chunk buffers over the same VkDeviceMemory.
+extern "C" void* basalt_alloc_vk_gtt_arena(size_t bytes) {
+    if (!is_vk_offload_enabled() || bytes == 0 || bytes > (13ull << 30)) return nullptr;
+    if (std::getenv("BASALT_VK_NO_GTT") != nullptr) return nullptr;   // A/B: the userptr import path
+    VkBridge& b = global_vk_bridge();
+    if (!b.is_ready()) {
+        std::string aerr;
+        if (!b.init(BASALT_VK_SPV_PATH, aerr)) return nullptr;
+    }
+    std::string gerr;
+    return b.alloc_gtt_arena(bytes, gerr);
+}
+
+extern "C" void basalt_free_vk_gtt_arena(void* ptr) {
+    global_vk_bridge().free_gtt_arena(ptr);
 }
 
 bool VkBridge::init_2pass(const std::string& gate_up_spv, const std::string& down_spv, std::string& err) {
