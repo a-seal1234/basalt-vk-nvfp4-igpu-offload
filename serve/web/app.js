@@ -507,6 +507,35 @@ function gpuFoot(g) {
   const sm = g.sm_clock, h2d = g.h2d_gbps, held = g.expert_slots;
   return [num(sm) ? `${fmt(sm)} MHz` : "", num(h2d) ? `${h2d} GB/s` : "", num(held) ? big(held) : ""].filter(Boolean).join(" · ");
 }
+// The fork's AMD iGPU card: sysfs readings beside the engine's Vulkan-offload stats log (hw.igpu); renders nothing when
+// the machine has no AMD GPU. d = the main dGPU's readings, dn its short name — its SM clock & power sit beside the iGPU's
+// Active MCLK so the dGPU is visibly not clock-limited by the iGPU.
+function igpuCard(ig, d, dn) {
+  const v = ig.vk || {};
+  const gtt = num(ig.gtt_total) ? `${gib(ig.gtt_used)} / ${gib(ig.gtt_total)}` : "-";
+  const badges = [["offload", v.offload], ["no_spin", v.no_spin], ["max_nt", v.max_nt]].filter(p => p[1] != null).map(p => `${p[0]}=${p[1]}`).join(" · ");
+  const vkD = num(v.vk_dispatches) ? v.vk_dispatches : 0, vkF = num(v.cpu_fallbacks) ? v.cpu_fallbacks : 0;
+  const T = Math.max(1, vkD + vkF);
+  const seg = (val, col, tip) => `<i style="width:${(val / T * 100).toFixed(2)}%;background:${col}" title="${esc(tip)}"></i>`;
+  const bar = vkD + vkF > 0 ? `<div class="sbar">${seg(vkD, T_VRAM, `iGPU ${fmt(vkD)}`)}${seg(vkF, T_CPU, `CPU fallback ${fmt(vkF)}`)}</div>` : `<div class="sbar"></div>`;
+  const st = esc(dn || "dGPU");
+  return `<div class="gpu igpu"><div class="gh" title="${esc(`${ig.card || ""} · PCI ${ig.pci_id || ""}`)}"><span class="gn">AMD iGPU</span><span class="gm">${esc(badges)}</span></div>`
+    + `<div class="sb-met">`
+    + sbRow(esc(BTI18N.t('hardware.load')), num(ig.util) ? `${Math.round(ig.util)}%` : "-", "")
+    + sbRow("Active MCLK", r0(ig.mclk_mhz), "MHz")
+    + sbRow("GTT", gtt, "GiB")
+    + (num(d.sm_clock) ? sbRow(esc(BTI18N.t('hardware.smClock')), r0(d.sm_clock), "MHz", st) : "")
+    + (num(d.power) ? sbRow(esc(BTI18N.t('hardware.power')), r0(d.power), "W", st) : "")
+    + `</div>` + bar
+    + cells([
+      ["iGPU", fmt(vkD)], ["CPU fallback", fmt(vkF)],
+      when(v.offload_pct, ["Offload", `${(+v.offload_pct).toFixed(1)} <span class="u">%</span>`]),
+      when(v.vk_submits, ["vk submits", fmt(v.vk_submits)]),
+      when(v.avg_submit_us, ["submit", `${(+v.avg_submit_us).toFixed(1)} <span class="u">µs</span>`]),
+      when(v.avg_wait_us, ["wait", `${(+v.avg_wait_us).toFixed(1)} <span class="u">µs</span>`]),
+      when(v.avg_batch_k, ["batch k", (+v.avg_batch_k).toFixed(2)]),
+    ]) + `</div>`;
+}
 function drawHw(hw, st, hist, eng) {
   gid = 0;
   const G = hw.gpus || [], H = Object.fromEntries((hist.gpus || []).map(x => [x.index, x]));
@@ -530,7 +559,8 @@ function drawHw(hw, st, hist, eng) {
       when(bw, [esc(BTI18N.t('hardware.ramBandwidth')), `${bw} <span class="u">GB/s</span>`]), held ? [esc(BTI18N.t('hardware.expertsInVram')), held, BTI18N.t('hardware.expertsHeldInVram')] : null, [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
       [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
       eng.version ? ["Basalt", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`] : null]);
-  html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
+  const ig = hw.igpu, dg = G[0] || {};
+  html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}${ig ? igpuCard(ig, dg, named[dg.index]) : ""}</div><div class="hw-s">${sys}</div></div>`);
 }
 
 /* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,

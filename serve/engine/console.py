@@ -387,4 +387,82 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
     if isinstance(cached, int) and isinstance(used, int):
         experts = min(used, int(info.get("ram_experts_mib") or 0) << 20)
         hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts}
+    hw["igpu"] = igpu_view()
     return hw
+
+
+# ------------------------------------------------------------------------------------------------ AMD iGPU + Vulkan offload
+# The fork's iGPU card: the AMD GPU's sysfs readings beside the engine's Vulkan-offload stats log.
+# Both are optional: no AMD card -> None and the dashboard hides the card; no stats log -> an empty "vk".
+
+VK_STATS_LOG = "/tmp/basalt_vk_stats.log"
+
+
+def _sysfs_text(path: str):
+    try:
+        with open(path, encoding="ascii", errors="replace") as fp:
+            return fp.read().strip()
+    except OSError:
+        return None
+
+
+def _sysfs_int(path: str):
+    text = _sysfs_text(path)
+    try:
+        return int(text) if text else None
+    except ValueError:
+        return None
+
+
+def _amd_igpu():
+    """The first AMD card's sysfs readings (vendor 0x1002), or None on a machine without one.
+    The card range matches the engine's own GTT scan (vk_bridge walks card0..card7); connector
+    directories (card1-DP-1) carry no vendor file and are skipped by the read."""
+    for i in range(8):
+        dev = f"/sys/class/drm/card{i}/device"
+        if _sysfs_text(dev + "/vendor") != "0x1002":
+            continue
+        mclk = None
+        for line in (_sysfs_text(dev + "/pp_dpm_mclk") or "").splitlines():   # "1: 2800Mhz *" — the starred line is the active level
+            m = re.search(r"(\d+)\s*M", line) if line.rstrip().endswith("*") else None
+            if m:
+                mclk = int(m.group(1))
+                break
+        return {"card": f"card{i}", "pci_id": _sysfs_text(dev + "/device"), "util": _sysfs_int(dev + "/gpu_busy_percent"),
+                "mclk_mhz": mclk, "gtt_used": _sysfs_int(dev + "/mem_info_gtt_used"),
+                "gtt_total": _sysfs_int(dev + "/mem_info_gtt_total")}
+    return None
+
+
+def _vk_stats():
+    """The engine's last /tmp/basalt_vk_stats.log line with numbers typed; None when the file is absent or empty.
+    The log is a single line, rewritten about every 250 dispatches (basalt_vk_write_stats in vk_bridge)."""
+    try:
+        with open(VK_STATS_LOG, encoding="ascii", errors="replace") as fp:
+            lines = [l for l in fp.read().splitlines() if l.strip()]
+    except OSError:
+        return None
+    if not lines:
+        return None
+    out = {}
+    for tok in lines[-1].split():
+        k, sep, v = tok.partition("=")
+        if not sep:
+            continue
+        try:
+            out[k] = int(v)
+        except ValueError:
+            try:
+                out[k] = float(v)
+            except ValueError:
+                out[k] = v
+    return out or None
+
+
+def igpu_view():
+    """The AMD iGPU's sysfs readings beside the engine's Vulkan-offload stats; None when the machine has no
+    AMD card, so the dashboard hides the card cleanly. hardware_view attaches it as hw["igpu"]."""
+    card = _amd_igpu()
+    if card is None:
+        return None
+    return {**card, "vk": _vk_stats() or {}}

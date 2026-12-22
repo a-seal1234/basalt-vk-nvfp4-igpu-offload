@@ -458,6 +458,7 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .gpu .vb { display: flex; flex-direction: column; gap: 8px; }
 .hw { height: 100%; align-content: start; display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 56px; }
 .hw-g, .hw-s { min-height: 0; }
+.hw-g > .gpu.igpu { margin-top: 40px; }   /* the fork's iGPU card stacks under the dGPU grid */
 .hw-s { display: flex; flex-direction: column; gap: clamp(12px, calc(2.4 * var(--vh)), 26px); }
 .hw-s .blk { display: flex; flex-direction: column; gap: 8px; }
 .hw-s > * { flex: none; }
