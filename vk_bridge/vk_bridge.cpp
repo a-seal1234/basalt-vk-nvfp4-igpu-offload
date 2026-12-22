@@ -932,6 +932,8 @@ std::atomic<int> g_vk_no_spin{-1};
 std::atomic<int> g_vk_max_nt{8};
 std::atomic<bool> g_vk_ts_enabled{false};
 std::atomic<int> g_vk_fence_spin{2};
+std::atomic<int> g_vk_min_k{1};
+std::atomic<int> g_vk_min_pairs{1};
 
 float fp16_to_fp32(uint16_t h) {
     uint32_t sign = static_cast<uint32_t>(h >> 15) & 1u;
@@ -2061,6 +2063,12 @@ bool is_vk_ts_enabled() { return g_vk_ts_enabled.load(std::memory_order_relaxed)
 void set_vk_fence_spin(int mode) { g_vk_fence_spin.store(std::clamp(mode, 0, 2), std::memory_order_relaxed); }
 int get_vk_fence_spin() { return g_vk_fence_spin.load(std::memory_order_relaxed); }
 
+void set_vk_min_k(int min_k) { g_vk_min_k.store(std::max(1, min_k), std::memory_order_relaxed); }
+int get_vk_min_k() { return g_vk_min_k.load(std::memory_order_relaxed); }
+
+void set_vk_min_pairs(int min_pairs) { g_vk_min_pairs.store(std::max(1, min_pairs), std::memory_order_relaxed); }
+int get_vk_min_pairs() { return g_vk_min_pairs.load(std::memory_order_relaxed); }
+
 void note_vk_job_nt(int nt) {
     if (nt < 1) return;
     const int idx = std::min(nt, 8);
@@ -2126,6 +2134,8 @@ extern "C" void basalt_vk_write_stats(unsigned long long vk_d, unsigned long lon
            << " no_spin=" << get_vk_no_spin()
            << " ts=" << (is_vk_ts_enabled() ? 1 : 0)
            << " fence_spin=" << get_vk_fence_spin()
+           << " min_k=" << get_vk_min_k()
+           << " min_pairs=" << get_vk_min_pairs()
            << " vk_dispatches=" << vk_d
            << " cpu_fallbacks=" << cpu_f
            << " offload_pct=" << pct
@@ -2192,6 +2202,8 @@ struct ConfigWatcher {
                         else if (k == "max_nt") set_vk_max_nt(val);
                         else if (k == "ts") set_vk_ts_enabled(val != 0);
                         else if (k == "fence_spin") set_vk_fence_spin(val);
+                        else if (k == "min_k") set_vk_min_k(val);
+                        else if (k == "min_pairs") set_vk_min_pairs(val);
                     }
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));

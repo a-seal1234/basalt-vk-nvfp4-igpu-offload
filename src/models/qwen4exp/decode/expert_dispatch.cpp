@@ -418,16 +418,30 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int nfb = 0;
             const int vk_max_nt = std::min(basalt::vk_bridge::get_vk_max_nt(),
                                            basalt::vk_bridge::VkBridge::kMaxBatchNt);
+            const int vk_min_k = basalt::vk_bridge::get_vk_min_k();
+            const int vk_min_pairs = basalt::vk_bridge::get_vk_min_pairs();
+            int vk_pairs_total = 0;
             for (int j = 0; j < njobs; ++j) {
                 const ExpertJobMulti& jb = d.jobs_multi[(size_t) j];
                 bool vk_ok = jb.nt >= 1 && jb.nt <= vk_max_nt && jb.blob != nullptr;
                 for (int t = 0; vk_ok && t < jb.nt; ++t)
                     if (jb.nact[t] == nullptr || jb.out[t] == nullptr) vk_ok = false;
                 if (vk_ok && nvk < kMaxWindowEntries) {
-                    basalt::vk_bridge::note_vk_job_nt(jb.nt);
                     vk_job[nvk++] = j;
+                    vk_pairs_total += jb.nt;
                 } else if (nfb < kMaxWindowEntries) {
                     fb_job[nfb++] = j;
+                }
+            }
+            if (nvk > 0 && (nvk < vk_min_k || vk_pairs_total < vk_min_pairs)) {
+                // Below threshold: route small misses straight to CPU AVX-512 (avoid 48 us iGPU queue_delay).
+                for (int k = 0; k < nvk && nfb < kMaxWindowEntries; ++k) {
+                    fb_job[nfb++] = vk_job[k];
+                }
+                nvk = 0;
+            } else {
+                for (int k = 0; k < nvk; ++k) {
+                    basalt::vk_bridge::note_vk_job_nt(d.jobs_multi[(size_t) vk_job[k]].nt);
                 }
             }
             const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);

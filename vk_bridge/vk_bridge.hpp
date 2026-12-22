@@ -138,6 +138,12 @@ bool is_vk_ts_enabled();
 void set_vk_fence_spin(int mode);
 int get_vk_fence_spin();
 
+void set_vk_min_k(int min_k);
+int get_vk_min_k();
+
+void set_vk_min_pairs(int min_pairs);
+int get_vk_min_pairs();
+
 void note_vk_job_nt(int nt);
 
 // Unpack ggml block_q8_0 (34 bytes: fp16 d + int8 qs[32]) into aligned SOA (x_q, x_d).
