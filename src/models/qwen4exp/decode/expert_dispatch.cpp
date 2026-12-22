@@ -432,6 +432,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (!vk_ok && nfb < kMaxWindowEntries) fb_job[nfb++] = j;
             }
             const uint32_t tail_off = (uint32_t) (fmt.bytes - fmt.tail);
+            bool fb_ran = false;
             int i = 0;
             while (i < npairs) {
                 const int n = std::min(basalt::vk_bridge::VkBridge::kRingSlots, npairs - i);
@@ -445,7 +446,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                        (uint32_t) fmt.up_off, (uint32_t) fmt.down_off, tail_off, jb.nact[t]};
                     outs[k] = jb.out[t];
                 }
-                if (vk_bridge.submit_expert_2pass_batch(n, bj, derr) &&
+                const bool sub_ok = vk_bridge.submit_expert_2pass_batch(n, bj, derr);
+                if (sub_ok && !fb_ran && nfb > 0) {
+                    fb_ran = true;
+                    for (int k = 0; k < nfb; ++k) {
+                        g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                        d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&d.jobs_multi[(size_t) fb_job[k]]),
+                                                       1, !d.prompt);
+                    }
+                }
+                if (sub_ok &&
                     vk_bridge.wait_expert_2pass_batch(n, bj, (uint32_t) fmt.n_embd, outs, derr)) {
                     g_vk_dispatches.fetch_add((uint64_t) n, std::memory_order_relaxed);
                 } else {
@@ -457,10 +467,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
                 i += n;
             }
-            for (int k = 0; k < nfb; ++k) {
-                g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&d.jobs_multi[(size_t) fb_job[k]]),
-                                               1, !d.prompt);
+            if (!fb_ran) {
+                for (int k = 0; k < nfb; ++k) {
+                    g_cpu_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                    d.pool->run_split_multi_native(fmt, const_cast<ExpertJobMulti*>(&d.jobs_multi[(size_t) fb_job[k]]),
+                                                   1, !d.prompt);
+                }
             }
             basalt_vk_write_stats((unsigned long long) g_vk_dispatches.load(std::memory_order_relaxed),
                                   (unsigned long long) g_cpu_fallbacks.load(std::memory_order_relaxed));

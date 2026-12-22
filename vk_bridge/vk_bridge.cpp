@@ -1502,9 +1502,23 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
         }
         const auto tc0 = std::chrono::steady_clock::now();
         static_cast<uint32_t*>(s.buf_off.ptr)[0] = off_in_buf;
-        unpack_q8_0_to_soa(b.q8_0_act, (b.n_embd / 64u) * 2u,
-                           static_cast<int8_t*>(s.buf_xq.ptr),
-                           static_cast<float*>(s.buf_xd.ptr));
+        int prev_slot = -1;
+        for (int k2 = 0; k2 < k; ++k2) {
+            if (jobs[k2].q8_0_act == b.q8_0_act && jobs[k2].n_embd == b.n_embd) {
+                prev_slot = jobs[k2].slot;
+                break;
+            }
+        }
+        const size_t n_q8 = (b.n_embd / 64u) * 2u;
+        if (prev_slot >= 0) {
+            auto& ps = impl_->ring[prev_slot];
+            std::memcpy(s.buf_xq.ptr, ps.buf_xq.ptr, n_q8 * 32u);
+            std::memcpy(s.buf_xd.ptr, ps.buf_xd.ptr, n_q8 * sizeof(float));
+        } else {
+            unpack_q8_0_to_soa(b.q8_0_act, n_q8,
+                               static_cast<int8_t*>(s.buf_xq.ptr),
+                               static_cast<float*>(s.buf_xd.ptr));
+        }
         const auto tc1 = std::chrono::steady_clock::now();
         copy_acc += static_cast<unsigned long long>(
             std::chrono::duration_cast<std::chrono::microseconds>(tc1 - tc0).count());
@@ -1513,11 +1527,11 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     vkResetCommandBuffer(impl_->batch_cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
     vkBeginCommandBuffer(impl_->batch_cmd, &bi);
+    vkCmdBindPipeline(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_gu);
     for (int k = 0; k < n; ++k) {
         const BatchJob& b = jobs[k];
         auto& s = impl_->ring[b.slot];
         PC1 pc1{b.n_ff, b.n_embd / 64u, 1u, b.up_off_bytes / 4u, b.tail_off_bytes / 4u, 0u};
-        vkCmdBindPipeline(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_gu);
         vkCmdBindDescriptorSets(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_gu, 0, 1, &s.ds_gu, 0, nullptr);
         vkCmdPushConstants(impl_->batch_cmd, impl_->pl_gu, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
         vkCmdDispatch(impl_->batch_cmd, (b.n_ff + 3u) / 4u, 1u, 1u);
@@ -1525,11 +1539,11 @@ bool VkBridge::submit_expert_2pass_batch(int n, const BatchJob* jobs, std::strin
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
     vkCmdPipelineBarrier(impl_->batch_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, nullptr, 0, nullptr);
+    vkCmdBindPipeline(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_dn);
     for (int k = 0; k < n; ++k) {
         const BatchJob& b = jobs[k];
         auto& s = impl_->ring[b.slot];
         PC2 pc2{b.n_embd, b.n_ff / 64u, 1u, b.down_off_bytes / 4u, b.tail_off_bytes / 4u, b.n_ff};
-        vkCmdBindPipeline(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_dn);
         vkCmdBindDescriptorSets(impl_->batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_dn, 0, 1, &s.ds_dn, 0, nullptr);
         vkCmdPushConstants(impl_->batch_cmd, impl_->pl_dn, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
         vkCmdDispatch(impl_->batch_cmd, (b.n_embd + 3u) / 4u, 1u, 1u);
