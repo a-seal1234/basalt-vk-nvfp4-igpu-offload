@@ -38,6 +38,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 }
 
 bool Prefill::Run::execute() {
+    refresh_prefill_exp2_cfg();
+    g_prefill_cpu_experts_taken.store(0, std::memory_order_relaxed);
+    g_prefill_cpu_layers_taken.store(0, std::memory_order_relaxed);
+    g_prefill_cpu_maybe_layers.store(0, std::memory_order_relaxed);
     // The direct successor's future lives on the Prefill object. Intermediate
     // stages therefore do not drain the complete remaining GPU chain here.
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -85,15 +89,22 @@ bool Prefill::Run::finish() {
     // stage can return while later GPUs are still processing the previous chunk.
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+    if (prefill_sync_stream(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     // an expert copy that failed on the copy stream surfaces here, not in the next request
-    if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
+    if (const cudaError_t cst = prefill_sync_stream(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    std::fprintf(stderr,
+                 "[prefill_exp2] tokens=%lld no_cpu=%d blocking_sync=%d cpu_share_cfg=%.2f cpu_maybe_layers=%llu cpu_layers_taken=%llu cpu_experts_taken=%llu ms=%.1f\n",
+                 (long long) n, prefill_no_cpu() ? 1 : 0, prefill_blocking_sync() ? 1 : 0, m.cpu_share_now,
+                 g_prefill_cpu_maybe_layers.load(std::memory_order_relaxed),
+                 g_prefill_cpu_layers_taken.load(std::memory_order_relaxed),
+                 g_prefill_cpu_experts_taken.load(std::memory_order_relaxed),
+                 ms_since(t_start));
     // The drains run at the top of a chunk or layer: after the last layer's work, nothing else would.
     if (!core::cuda_drain_error("an error was first seen after the prompt read's last layer")) {
         err = "prefill: a CUDA error was pending after the last layer";

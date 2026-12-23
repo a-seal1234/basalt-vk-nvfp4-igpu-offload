@@ -76,12 +76,12 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         return false;
     }
     // Widen before the routing sync so both the CPU copy and the GPU products see the same FP32 rows.
-    if (cpu_maybe) m.mixed32(T, m.cs);
+    if (cpu_maybe && !prefill_no_cpu()) m.mixed32(T, m.cs);
     // a stall here is the GPU (this layer's attention and router, or the previous layer's
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+    if (prefill_sync_stream(m.cs) != cudaSuccess) {
         err = "prefill: waiting for expert routing failed";
         return false;
     }

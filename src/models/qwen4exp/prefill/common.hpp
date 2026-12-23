@@ -10,8 +10,13 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <string>
+#include <thread>
+#include <cuda_runtime.h>
 
 namespace basalt::prefill::detail {
 
@@ -75,6 +80,53 @@ inline int ring_slots(size_t T) {
 constexpr int DQ = 8;
 constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one half of the ring)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// ---- Exp 2: prefill-only CPU offload & blocking sync toggles ----
+inline std::atomic<bool> g_prefill_no_cpu{false};
+inline std::atomic<bool> g_prefill_blocking_sync{true};
+inline std::atomic<unsigned long long> g_prefill_cpu_experts_taken{0};
+inline std::atomic<unsigned long long> g_prefill_cpu_layers_taken{0};
+inline std::atomic<unsigned long long> g_prefill_cpu_maybe_layers{0};
+
+inline void refresh_prefill_exp2_cfg() {
+    bool no_cpu = false;
+    bool blk_sync = true;
+    if (const char* e = std::getenv("BASALT_PREFILL_NO_CPU")) no_cpu = (std::atoi(e) != 0);
+    if (const char* e = std::getenv("BASALT_PREFILL_BLOCKING_SYNC")) blk_sync = (std::atoi(e) != 0);
+    std::ifstream f("/tmp/basalt_vk_config");
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq);
+        const int v = std::atoi(line.substr(eq + 1).c_str());
+        if (k == "prefill_no_cpu") no_cpu = (v != 0);
+        else if (k == "prefill_blocking_sync") blk_sync = (v != 0);
+    }
+    g_prefill_no_cpu.store(no_cpu, std::memory_order_relaxed);
+    g_prefill_blocking_sync.store(blk_sync, std::memory_order_relaxed);
+}
+
+inline bool prefill_no_cpu() { return g_prefill_no_cpu.load(std::memory_order_relaxed); }
+inline bool prefill_blocking_sync() { return g_prefill_blocking_sync.load(std::memory_order_relaxed); }
+
+inline cudaError_t prefill_sync_stream(cudaStream_t s) {
+    if (!prefill_blocking_sync()) return cudaStreamSynchronize(s);
+    for (;;) {
+        const cudaError_t q = cudaStreamQuery(s);
+        if (q != cudaErrorNotReady) return q;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+
+inline cudaError_t prefill_sync_event(cudaEvent_t ev) {
+    if (!prefill_blocking_sync()) return cudaEventSynchronize(ev);
+    for (;;) {
+        const cudaError_t q = cudaEventQuery(ev);
+        if (q != cudaErrorNotReady) return q;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
 
 /// R: the prompt path's BF16 rows or the drafter pass's FP32 rows
 template <class RT>

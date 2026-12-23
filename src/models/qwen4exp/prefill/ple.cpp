@@ -75,7 +75,7 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
         !check(cudaEventRecord(m.ple_copied[ple_buf], up), "record completion")) return false;
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-        if (!check(cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]), "wait for previous buffer")) return false;
+        if (!check(prefill_sync_event(m.ple_copied[ple_buf ^ 1]), "wait for previous buffer")) return false;
         ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {
             return run.ple_gather(c1, b, run.ple_next_err);
         });

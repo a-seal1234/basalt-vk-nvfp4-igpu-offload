@@ -38,8 +38,12 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
                 cand.emplace_back(c, e);
         }
         std::sort(cand.begin(), cand.end());
-        const size_t take = std::min(cand.size(), (size_t) std::llround(m.cpu_share_now * (double) n_stream));
+        g_prefill_cpu_maybe_layers.fetch_add(1, std::memory_order_relaxed);
+        const double share_eff = prefill_no_cpu() ? 0.0 : m.cpu_share_now;
+        const size_t take = std::min(cand.size(), (size_t) std::llround(share_eff * (double) n_stream));
         if (take > 0) {
+            g_prefill_cpu_layers_taken.fetch_add(1, std::memory_order_relaxed);
+            g_prefill_cpu_experts_taken.fetch_add((unsigned long long) take, std::memory_order_relaxed);
             on_cpu.assign((size_t) m.g->n_expert, 0);
             for (size_t i = 0; i < take; ++i) {
                 on_cpu[(size_t) cand[i].second] = 1;
@@ -120,7 +124,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         }
         cpu_fut = std::async(std::launch::async, [&m = m, &cf, q2, inputs, &owner = owner, act_stride, per_fmts]() -> bool {
             const core::OnDevice od(m.device);
-            if (cudaStreamSynchronize(m.cpu_s) != cudaSuccess) return false;
+            if (prefill_sync_stream(m.cpu_s) != cudaSuccess) return false;
             // Each input may feed several jobs. Finish all quantization before any job writes back to cpu_rows.
             for (size_t i = 0; i < inputs; ++i) {
                 const float* x = m.cpu_rows + i * N;
